@@ -4,6 +4,12 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 
 ## [Unreleased]
 
+## [0.2.1]
+
+- Mouse capture and cursor-jumping fixes: fixed macOS pointer warp handling so synthetic warps are distinguished from real mouse motion and queued events by timestamp, prevented warps from leaking into relative motion or stale UI events, and tightened hidden-cursor warp detection on the host so games that repeatedly re-center the pointer stay locked smoothly.
+- Input-area and multi-display fixes: kept the host input area aligned with the captured display's current mode and picture size, and clamped cursor releases off the streamed display to the nearest edge on it.
+- Synchronized input and cursor trace mode: bounded, asynchronous JSONL diagnostics tracing across client and host (`Settings › General › Diagnostics`, `-input-trace`, or `PLANCK_INPUT_TRACE=1`) for troubleshooting pointer lock, cursor state, and relative-motion issues, with zero overhead when disabled.
+
 ## [0.2.0]
 
 - Breaking: default ports are now UDP 41000 (discovery), 41001 (QUIC control) and 41002 (media). The old 47700-47702 fall in the range WSL's mirrored networking reserves on Windows, where the host could not start. A `host.json` that still holds the old defaults moves to the new ones; custom ports stay. Update host and client together: older clients listen for hosts on 47700.
