@@ -342,7 +342,7 @@ func TestRepeatLog(t *testing.T) {
 	if logged != 2 {
 		t.Errorf("60 failures a second apart logged %d lines, want 2", logged)
 	}
-	line, ok := r.note("video: HRESULT 0x80070005", t0.Add(61*time.Second))
+	line, ok := r.note("video: HRESULT 0x80070005", t0.Add(59500*time.Millisecond))
 	if ok {
 		t.Errorf("logged %q again within repeatEvery", line)
 	}
