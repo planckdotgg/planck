@@ -15,8 +15,8 @@ func List() ([]capture.Display, error) { return dxgi.Displays() }
 
 // Open captures the display with this ID; empty opens the primary display.
 // Closing the source frees its device.
-func Open(id string, opts Options) (*Source, error) {
-	src, err := dxgi.OpenDisplay(id, dxgi.Options{HDR: opts.HDR})
+func Open(id string, _ Options) (*Source, error) {
+	src, err := dxgi.OpenDisplay(id, dxgi.Options{})
 	if err != nil {
 		return nil, err
 	}

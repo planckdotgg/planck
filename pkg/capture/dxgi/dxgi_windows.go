@@ -7,6 +7,7 @@ package dxgi
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"time"
 	"unsafe"
 
@@ -22,11 +23,17 @@ type Source struct {
 	output  win.Output
 	owned   *Device
 	adapter gpu.Adapter
-	hdr     bool
+	// name is the output's GDI device name, by which Recover finds it again.
+	name    string
 	format  capture.Format
 	width   int
 	height  int
 	refresh float64
+	// hdr is whether the desktop was in HDR10 when duplication last
+	// started; white is then the nits Windows composes SDR white at.
+	hdr   bool
+	white float64
+	conv  *converter
 
 	// Out parameters of the per-frame COM calls live on the heap so the
 	// calls do not allocate.
@@ -37,16 +44,16 @@ type Source struct {
 }
 
 // Options configure OpenDisplay.
-type Options struct {
-	// HDR asks for 10-bit or FP16 surfaces through
-	// IDXGIOutput5::DuplicateOutput1 when the desktop is in HDR.
-	HDR bool
-}
+type Options struct{}
+
+// duplicateFormats are the surfaces asked of DuplicateOutput1, in order of
+// preference: an HDR desktop comes as scRGB FP16, an SDR one as BGRA8.
+var duplicateFormats = []uint32{win.DXGI_FORMAT_R16G16B16A16_FLOAT, win.DXGI_FORMAT_R10G10B10A2_UNORM, win.DXGI_FORMAT_B8G8R8A8_UNORM}
 
 // OpenDisplay duplicates the display with this ID (`\\.\DISPLAY1`; empty
 // for the primary display) on a new D3D11 device of the adapter that drives
 // it. The source owns the device; encoders take it from Device.
-func OpenDisplay(id string, opts Options) (*Source, error) {
+func OpenDisplay(id string, _ Options) (*Source, error) {
 	out, adapter, err := findOutput(id)
 	if err != nil {
 		return nil, err
@@ -56,7 +63,7 @@ func OpenDisplay(id string, opts Options) (*Source, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err := Open(dev.D3D, dev.Info, out, opts.HDR)
+	s, err := Open(dev.D3D, dev.Info, out)
 	if err != nil {
 		dev.Close()
 		return nil, err
@@ -66,12 +73,15 @@ func OpenDisplay(id string, opts Options) (*Source, error) {
 }
 
 // Open duplicates output on device, which must be a D3D11 device of the
-// adapter that owns the output. hdr asks for 10-bit or FP16 surfaces through
-// IDXGIOutput5::DuplicateOutput1.
-func Open(device win.Device, adapter gpu.Adapter, output win.Output, hdr bool) (*Source, error) {
+// adapter that owns the output. Frames say whether the desktop is in HDR,
+// which is read again each time duplication starts.
+func Open(device win.Device, adapter gpu.Adapter, output win.Output) (*Source, error) {
 	s := &Source{
-		device: device, output: output, adapter: adapter, hdr: hdr,
+		device: device, output: output, adapter: adapter,
 		info: new(win.OutduplFrameInfo), res: new(*win.Object), tex: new(*win.Object),
+	}
+	if d, err := output.Desc(); err == nil {
+		s.name = d.Name()
 	}
 	if err := s.duplicate(); err != nil {
 		return nil, err
@@ -80,12 +90,9 @@ func Open(device win.Device, adapter gpu.Adapter, output win.Output, hdr bool) (
 	return s, nil
 }
 
+// duplicate starts duplication and reads the desktop's mode and HDR state.
 func (s *Source) duplicate() error {
-	var formats []uint32
-	if s.hdr {
-		formats = []uint32{win.DXGI_FORMAT_R10G10B10A2_UNORM, win.DXGI_FORMAT_R16G16B16A16_FLOAT, win.DXGI_FORMAT_B8G8R8A8_UNORM}
-	}
-	dup, err := s.output.Duplicate(s.device.Object, formats)
+	dup, err := duplicateOutput(s.output, s.device)
 	if err != nil {
 		return fmt.Errorf("dxgi: duplicate output on %s: %w", s.adapter.Name, err)
 	}
@@ -104,8 +111,39 @@ func (s *Source) duplicate() error {
 	default:
 		s.format = capture.FormatBGRA8
 	}
+	s.hdr = false
+	if d1, err := s.output.Desc1(); err == nil {
+		s.hdr = d1.ColorSpace == colorSpaceHDR10
+	}
+	s.white = 80
+	if s.hdr && s.name != "" {
+		if w, err := win.SDRWhiteNits(s.name); err == nil {
+			s.white = w
+		}
+	}
 	return nil
 }
+
+// duplicateOutput duplicates output from a thread moved onto the input
+// desktop and made Per-Monitor-V2 DPI aware, which DuplicateOutput1 needs.
+// UAC's secure desktop and the lock screen are Winlogon, which only a
+// LocalSystem process can open; any other gets E_ACCESSDENIED until the
+// user returns to Default.
+func duplicateOutput(output win.Output, device win.Device) (win.Duplication, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	_ = win.SyncThreadDesktop()
+	restore, _ := win.PerMonitorDPI()
+	defer restore()
+	return output.Duplicate(device.Object, duplicateFormats)
+}
+
+// HDR reports whether the desktop was in HDR10 when duplication last
+// started.
+func (s *Source) HDR() bool { return s.hdr }
+
+// LiveHDR says frames carry the desktop's HDR state as duplication saw it.
+func (s *Source) LiveHDR() bool { return true }
 
 func (s *Source) Size() (int, int)       { return s.width, s.height }
 func (s *Source) Refresh() float64       { return s.refresh }
@@ -156,6 +194,7 @@ func (s *Source) Next(timeout time.Duration) (capture.Frame, error) {
 			Format:    s.format,
 			Width:     s.width,
 			Height:    s.height,
+			HDR:       s.hdr,
 			Presented: clock.ToDuration(s.info.LastPresentTime),
 			Acquired:  acquired,
 		}, nil
@@ -208,19 +247,25 @@ func releaseErr(err error) error {
 }
 
 // Recover reopens duplication after Next returned capture.ErrAccessLost: a
-// mode change, a full-screen switch, or the secure desktop (UAC, lock
-// screen), during which duplication fails until the user returns. It retries
-// every interval until it succeeds or timeout passes. Size, Format and
-// Refresh reflect the new mode afterwards.
+// mode change, a full-screen switch, HDR turned on or off, or the secure
+// desktop (UAC, lock screen), during which duplication fails until the user
+// returns. It retries every interval until it succeeds or timeout passes.
+// Each try finds the output again from a new DXGI factory: an output kept
+// from before an HDR switch reports the old colour space. Size, Format,
+// Refresh and HDR reflect the new mode afterwards.
 func (s *Source) Recover(timeout, interval time.Duration) error {
 	s.Release()
 	if s.dup.Object != nil {
 		s.dup.Release()
 		s.dup.Object = nil
 	}
+	s.conv.dropViews()
 	deadline := time.Now().Add(timeout)
 	for {
-		err := s.duplicate()
+		err := s.refreshOutput()
+		if err == nil {
+			err = s.duplicate()
+		}
 		if err == nil {
 			return nil
 		}
@@ -229,6 +274,31 @@ func (s *Source) Recover(timeout, interval time.Duration) error {
 		}
 		time.Sleep(interval)
 	}
+}
+
+var errOutputMoved = errors.New("dxgi: the display moved to another GPU")
+
+// refreshOutput replaces the output with the one of the same GDI name on a
+// new factory. A display that went away for the moment (a mode switch) is
+// retryable; one now driven by another adapter is not, as the device is
+// this adapter's.
+func (s *Source) refreshOutput() error {
+	if s.name == "" {
+		return nil
+	}
+	out, adapter, err := findOutput(s.name)
+	if err != nil {
+		return fmt.Errorf("%w: %w", err, win.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)
+	}
+	if adapter.LUID != s.adapter.LUID {
+		out.Release()
+		return fmt.Errorf("%w: %s", errOutputMoved, adapter.Name)
+	}
+	if s.output.Object != nil {
+		s.output.Release()
+	}
+	s.output = out
+	return nil
 }
 
 // retryable reports the duplication errors that clear by themselves: the
@@ -262,6 +332,8 @@ func (s *Source) Close() error {
 		s.output.Release()
 		s.output.Object = nil
 	}
+	s.conv.close()
+	s.conv = nil
 	s.owned.Close()
 	return nil
 }

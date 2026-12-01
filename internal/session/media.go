@@ -41,8 +41,11 @@ type VideoParams struct {
 	ScalePct int
 	// ChunkLen is the shard size PyroWave frames its chunks in.
 	ChunkLen int
-	// HDR10 streams an HDR desktop as BT.2020 PQ, when capture delivers
-	// it 10-bit; an 8-bit capture encodes SDR.
+	// HDR10 allows an HDR10 (BT.2020 PQ) stream while the desktop is in
+	// HDR: the client and codec carry it and the client follows a stream
+	// switch. The pipe settles each change of the desktop's HDR state with
+	// the stream (settleHDR); an SDR stream of an HDR desktop is tone
+	// mapped.
 	HDR10 bool
 }
 
@@ -114,8 +117,12 @@ type sourcePipe struct {
 	cfg     encode.Config // the encoder's, after fallbacks
 	// openEnc opens the encoder, encode.Open when nil.
 	openEnc func(encode.Config, ...gpu.Device) (encode.Encoder, error)
-	// opened hears of each encoder before it encodes its first picture.
-	opened func(encode.Config)
+	// settle hears the HDR10 the frames ask for, and why, when that
+	// changes, before the encoder opens for them; it returns the HDR10 the
+	// stream carries.
+	settle func(want bool, why string) bool
+	// want and hdr are the last HDR10 asked for and the one settled.
+	want, hdr bool
 	// gate runs between a picture's capture and its encode; true forces a
 	// keyframe.
 	gate func() bool
@@ -165,8 +172,12 @@ func (p *sourcePipe) next(timeout time.Duration, forceKey bool, dst []byte, emit
 	if a, ok := p.src.(interface{ AccumulatedFrames() int }); ok {
 		p.st.Accum = a.AccumulatedFrames()
 	}
-	if p.enc == nil || f.Format != p.srcFmt || f.Width != p.w || f.Height != p.h {
-		if err := p.openEncoder(f); err != nil {
+	hdr, err := p.prepare(&f)
+	if err != nil {
+		return encode.Packet{}, 0, false, err
+	}
+	if p.enc == nil || f.Format != p.srcFmt || f.Width != p.w || f.Height != p.h || hdr != p.cfg.HDR10 {
+		if err := p.openEncoder(f, hdr); err != nil {
 			return encode.Packet{}, 0, false, err
 		}
 		forceKey = true
@@ -247,12 +258,73 @@ type pipeStages struct {
 func (p *sourcePipe) stages() pipeStages { return p.st }
 
 // hdrSource reports whether frames of format f carry the HDR10 the
-// params ask for: only an RGB10A2 capture of an HDR desktop holds PQ.
+// params ask for, from a source that cannot say whether its desktop is in
+// HDR: only an RGB10A2 capture of an HDR desktop holds PQ.
 func hdrSource(p VideoParams, f capture.Format) bool {
 	return p.HDR10 && p.Chroma.TenBit() && f == capture.FormatRGB10A2
 }
 
-func (p *sourcePipe) openEncoder(f capture.Frame) error {
+// frameConverter is a capture.Source that turns its frames into BT.2020 PQ
+// or SDR BT.709 on the GPU (dxgi.Source).
+type frameConverter interface {
+	Convert(f capture.Frame, pq bool) (capture.Frame, error)
+}
+
+// liveHDR is a capture.Source whose frames say whether the desktop is in
+// HDR (capture.Frame.HDR).
+type liveHDR interface{ LiveHDR() bool }
+
+// Why a stream is or is not HDR10, for the client's profile.
+const (
+	hdrOn         = "HDR desktop and HDR client display"
+	hdrDesktopSDR = "the host desktop is not in HDR"
+)
+
+// wantHDR is the HDR10 frame f asks for, and why.
+func (p *sourcePipe) wantHDR(f capture.Frame) (bool, string) {
+	if !p.params.HDR10 || !p.params.Chroma.TenBit() {
+		return false, ""
+	}
+	if _, ok := p.src.(liveHDR); !ok {
+		if hdrSource(p.params, f.Format) {
+			return true, hdrOn
+		}
+		return false, hdrCaptured8Bit
+	}
+	_, conv := p.src.(frameConverter)
+	switch {
+	case !f.HDR:
+		return false, hdrDesktopSDR
+	case !conv && f.Format != capture.FormatRGB10A2:
+		return false, hdrCaptured8Bit
+	}
+	return true, hdrOn
+}
+
+// prepare settles the HDR10 f is encoded with and converts f for it: a
+// change of the desktop's HDR state goes to settle once, not per frame.
+func (p *sourcePipe) prepare(f *capture.Frame) (bool, error) {
+	want, why := p.wantHDR(*f)
+	if p.enc == nil || want != p.want {
+		p.want, p.hdr = want, want
+		if p.settle != nil {
+			p.hdr = p.settle(want, why)
+		}
+	}
+	hdr := p.hdr
+	if c, ok := p.src.(frameConverter); ok {
+		out, err := c.Convert(*f, hdr)
+		if err != nil {
+			return false, err
+		}
+		*f = out
+	} else if hdr && f.Format != capture.FormatRGB10A2 {
+		hdr = false
+	}
+	return hdr, nil
+}
+
+func (p *sourcePipe) openEncoder(f capture.Frame, hdr bool) error {
 	if p.enc != nil {
 		p.enc.Close()
 		p.enc = nil
@@ -261,7 +333,7 @@ func (p *sourcePipe) openEncoder(f capture.Frame) error {
 		Codec: p.params.Codec, Chroma: p.params.Chroma, Source: f.Format,
 		Width: f.Width &^ 1, Height: f.Height &^ 1, FPS: p.params.FPS, BitrateKbps: p.params.BitrateKbps,
 		Slices: p.params.Slices, SubFrame: p.params.SubFrame, Split: p.params.Split, ChunkLen: p.params.ChunkLen,
-		HDR10: hdrSource(p.params, f.Format),
+		HDR10: hdr,
 	}
 	open := p.openEnc
 	if open == nil {
@@ -282,13 +354,10 @@ func (p *sourcePipe) openEncoder(f capture.Frame) error {
 	}
 	p.enc, p.cfg, p.srcFmt, p.w, p.h = enc, cfg, f.Format, f.Width, f.Height
 	p.info.Width, p.info.Height = cfg.Width, cfg.Height
-	if p.opened != nil {
-		p.opened(cfg)
-	}
 	return nil
 }
 
-func (p *sourcePipe) watchEncoder(fn func(encode.Config)) { p.opened = fn }
+func (p *sourcePipe) settleHDR(fn func(want bool, why string) bool) { p.settle = fn }
 
 func (p *sourcePipe) gateEncode(fn func() bool) { p.gate = fn }
 

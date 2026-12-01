@@ -17,7 +17,7 @@ import (
 )
 
 // openCapture finds the first output of the matching adapter and duplicates it.
-func openCapture(d *device, hdr bool) (*dxgi.Source, win.OutputDesc, error) {
+func openCapture(d *device) (*dxgi.Source, win.OutputDesc, error) {
 	outs, err := d.adapter.Outputs()
 	if err != nil {
 		return nil, win.OutputDesc{}, err
@@ -33,7 +33,7 @@ func openCapture(d *device, hdr bool) (*dxgi.Source, win.OutputDesc, error) {
 	if err != nil {
 		return nil, desc, err
 	}
-	src, err := dxgi.Open(d.dev, d.info, outs[0], hdr)
+	src, err := dxgi.Open(d.dev, d.info, outs[0])
 	return src, desc, err
 }
 
@@ -55,7 +55,6 @@ func runDDA(args []string) error {
 	fs := flag.NewFlagSet("dda", flag.ExitOnError)
 	adapter := fs.String("adapter", "AMD", "adapter that owns the display")
 	frames := fs.Int("frames", 600, "measured frames")
-	hdr := fs.Bool("hdr", false, "use DuplicateOutput1 with 10-bit/FP16 formats")
 	animate := fs.Bool("animate", true, "drive desktop motion with a small window")
 	fs.Parse(args)
 
@@ -64,7 +63,7 @@ func runDDA(args []string) error {
 		return err
 	}
 	defer d.Close()
-	src, desc, err := openCapture(d, *hdr)
+	src, desc, err := openCapture(d)
 	if err != nil {
 		return err
 	}

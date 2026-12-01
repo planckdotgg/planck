@@ -69,6 +69,16 @@ func (o *Object) call3(index int, a, b, c uintptr) uintptr {
 	return r
 }
 
+func (o *Object) call4(index int, a, b, c, d uintptr) uintptr {
+	r, _, _ := syscall.SyscallN(o.vtbl[index], uintptr(unsafe.Pointer(o)), a, b, c, d)
+	return r
+}
+
+func (o *Object) call6(index int, a, b, c, d, e, f uintptr) uintptr {
+	r, _, _ := syscall.SyscallN(o.vtbl[index], uintptr(unsafe.Pointer(o)), a, b, c, d, e, f)
+	return r
+}
+
 func (o *Object) Release() {
 	if o != nil {
 		o.call0(2)

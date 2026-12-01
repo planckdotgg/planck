@@ -36,7 +36,7 @@ func runPipeline(args []string) error {
 		return err
 	}
 	defer nv.Close()
-	src, desc, err := openCapture(amd, false)
+	src, desc, err := openCapture(amd)
 	if err != nil {
 		return err
 	}

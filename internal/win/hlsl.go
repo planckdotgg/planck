@@ -1,16 +1,15 @@
 //go:build windows
 
-package pyrowave
+package win
 
 import (
 	"fmt"
+	"syscall"
 	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 var (
-	d3dcompiler    = windows.NewLazySystemDLL("d3dcompiler_47.dll")
+	d3dcompiler    = syscall.NewLazyDLL("d3dcompiler_47.dll")
 	procD3DCompile = d3dcompiler.NewProc("D3DCompile")
 )
 
@@ -20,32 +19,35 @@ const (
 	blobGetBufferSize            = 4
 )
 
-// compileHLSL compiles one cs_5_0 entry point of src to bytecode.
-func compileHLSL(src, entry string) ([]byte, error) {
+// CompileHLSL compiles one cs_5_0 entry point of src to bytecode with
+// d3dcompiler_47, which ships with Windows. name labels errors.
+func CompileHLSL(name, src, entry string) ([]byte, error) {
 	if err := procD3DCompile.Find(); err != nil {
-		return nil, fmt.Errorf("pyrowave: d3dcompiler_47.dll: %w", err)
+		return nil, fmt.Errorf("win: d3dcompiler_47.dll: %w", err)
 	}
 	srcB := []byte(src)
-	name := append([]byte("pyrowave.hlsl"), 0)
+	nameB := append([]byte(name), 0)
 	entryB := append([]byte(entry), 0)
 	target := append([]byte("cs_5_0"), 0)
-	var code, errs uintptr
-	r := d3dCompile(uintptr(unsafe.Pointer(&srcB[0])), uintptr(len(srcB)), uintptr(unsafe.Pointer(&name[0])),
+	var code, errs *Object
+	r := d3dCompile(uintptr(unsafe.Pointer(&srcB[0])), uintptr(len(srcB)), uintptr(unsafe.Pointer(&nameB[0])),
 		uintptr(unsafe.Pointer(&entryB[0])), uintptr(unsafe.Pointer(&target[0])),
 		uintptr(unsafe.Pointer(&code)), uintptr(unsafe.Pointer(&errs)))
-	if errs != 0 {
+	if errs != nil {
 		msg := string(blobBytes(errs))
-		release(&errs)
+		errs.Release()
 		if err := hr(r); err != nil {
-			release(&code)
-			return nil, fmt.Errorf("pyrowave: D3DCompile %s: %w: %s", entry, err, msg)
+			if code != nil {
+				code.Release()
+			}
+			return nil, fmt.Errorf("win: D3DCompile %s %s: %w: %s", name, entry, err, msg)
 		}
 	}
 	if err := hr(r); err != nil {
-		return nil, fmt.Errorf("pyrowave: D3DCompile %s: %w", entry, err)
+		return nil, fmt.Errorf("win: D3DCompile %s %s: %w", name, entry, err)
 	}
 	out := append([]byte(nil), blobBytes(code)...)
-	release(&code)
+	code.Release()
 	return out, nil
 }
 
@@ -55,8 +57,8 @@ func d3dCompile(src, n, name, entry, target, code, errs uintptr) uintptr {
 	return r
 }
 
-func blobBytes(blob uintptr) []byte {
-	p := call0(blob, blobGetBufferPointer)
-	n := call0(blob, blobGetBufferSize)
-	return unsafe.Slice((*byte)(ptr(p)), n)
+func blobBytes(blob *Object) []byte {
+	p := blob.call0(blobGetBufferPointer)
+	n := blob.call0(blobGetBufferSize)
+	return unsafe.Slice((*byte)(Ptr(p)), n)
 }
