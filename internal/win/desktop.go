@@ -5,8 +5,6 @@ package win
 import (
 	"errors"
 	"fmt"
-	"syscall"
-	"unsafe"
 )
 
 var (
@@ -14,15 +12,11 @@ var (
 	procSetThreadDesktop             = user32.NewProc("SetThreadDesktop")
 	procCloseDesktop                 = user32.NewProc("CloseDesktop")
 	procSetThreadDpiAwarenessContext = user32.NewProc("SetThreadDpiAwarenessContext")
-	procGetThreadDesktop             = user32.NewProc("GetThreadDesktop")
-	procGetUserObjectInformationW    = user32.NewProc("GetUserObjectInformationW")
-	procGetCurrentThreadID           = kernel32.NewProc("GetCurrentThreadId")
 )
 
 const (
 	dfAllowOtherAccountHook = 0x1
 	genericAll              = 0x10000000
-	uoiName                 = 2
 	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, (HANDLE)-4.
 	dpiAwarenessContextPerMonitorV2 = ^uintptr(3)
 )
@@ -46,22 +40,6 @@ func SyncThreadDesktop() error {
 		return fmt.Errorf("win: SetThreadDesktop: %w", err)
 	}
 	return nil
-}
-
-// ThreadDesktopName is the name of the calling thread's desktop
-// ("Default", "Winlogon").
-func ThreadDesktopName() string {
-	tid, _, _ := procGetCurrentThreadID.Call()
-	h, _, _ := procGetThreadDesktop.Call(tid)
-	if h == 0 {
-		return ""
-	}
-	var buf [64]uint16
-	var n uint32
-	if ok, _, _ := procGetUserObjectInformationW.Call(h, uoiName, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)*2), uintptr(unsafe.Pointer(&n))); ok == 0 {
-		return ""
-	}
-	return syscall.UTF16ToString(buf[:])
 }
 
 // PerMonitorDPI makes the calling OS thread Per-Monitor-V2 DPI aware until

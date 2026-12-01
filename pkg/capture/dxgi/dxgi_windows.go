@@ -138,10 +138,6 @@ func duplicateOutput(output win.Output, device win.Device) (win.Duplication, err
 	return output.Duplicate(device.Object, duplicateFormats)
 }
 
-// HDR reports whether the desktop was in HDR10 when duplication last
-// started.
-func (s *Source) HDR() bool { return s.hdr }
-
 // LiveHDR says frames carry the desktop's HDR state as duplication saw it.
 func (s *Source) LiveHDR() bool { return true }
 

@@ -81,14 +81,14 @@ func SDRWhiteNits(gdiName string) (float64, error) {
 		if err := dcGetDeviceInfo(&w.Header); err != nil {
 			return defaultSDRWhiteNits, err
 		}
-		return SDRWhiteLevelNits(w.Level), nil
+		return sdrWhiteLevelNits(w.Level), nil
 	}
 	return defaultSDRWhiteNits, fmt.Errorf("win: no active display path for %s", gdiName)
 }
 
-// SDRWhiteLevelNits converts DISPLAYCONFIG_SDR_WHITE_LEVEL, where 1000
+// sdrWhiteLevelNits converts DISPLAYCONFIG_SDR_WHITE_LEVEL, where 1000
 // is 80 nits, to nits.
-func SDRWhiteLevelNits(level uint32) float64 {
+func sdrWhiteLevelNits(level uint32) float64 {
 	if level == 0 {
 		return defaultSDRWhiteNits
 	}
