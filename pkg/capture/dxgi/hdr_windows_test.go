@@ -13,6 +13,7 @@ import (
 	"github.com/planckdotgg/planck/internal/win"
 	"github.com/planckdotgg/planck/pkg/capture"
 	"github.com/planckdotgg/planck/pkg/capture/hdrmath"
+	"github.com/planckdotgg/planck/pkg/gpu"
 )
 
 // TestDuplicateOutput1Primary: DuplicateOutput1 succeeds on the primary
@@ -26,11 +27,13 @@ func TestDuplicateOutput1Primary(t *testing.T) {
 		t.Skipf("no display: %v", err)
 	}
 	defer out.Release()
-	if adapter.Software {
-		// CI runners have only Microsoft Basic Render Driver, which makes
-		// no D3D11 device for duplication (DXGI_ERROR_UNSUPPORTED). On a
-		// real GPU that error is the bug this test is for.
-		t.Skipf("primary display on the software adapter %s", adapter.Name)
+	if adapter.Software || adapter.Vendor == gpu.VendorMicrosoft {
+		// CI runners drive their display with Microsoft Basic Render
+		// Driver, which is not flagged as software but makes no hardware
+		// D3D11 device (DXGI_ERROR_UNSUPPORTED). The skip goes by vendor,
+		// never by error: on a real GPU that error is the bug this test
+		// is for.
+		t.Skipf("primary display on %s (vendor 0x%04x, device 0x%04x), not a GPU", adapter.Name, uint32(adapter.Vendor), adapter.DeviceID)
 	}
 	o5, err := out.QueryInterface(&win.IID_IDXGIOutput5)
 	if err != nil {
