@@ -122,6 +122,9 @@ type stream struct {
 	// calibrate is the calibration stream the client asked for, "" for a
 	// stream of this machine's screen.
 	calibrate CalibrationMode
+	// reopenLog quiets the video loop's reopen failures; only that loop
+	// touches it.
+	reopenLog repeatLog
 }
 
 func newStream(h *Host, sess *transport.Session) *stream {
@@ -714,7 +717,9 @@ func (st *stream) videoLoop() {
 			p.BitrateKbps = kbps
 			var err error
 			if pipe, err = st.h.open(p); err != nil {
-				st.h.fail("video: %v", err)
+				if line, ok := st.reopenLog.note("video: "+err.Error(), time.Now()); ok {
+					st.h.fail("%s", line)
+				}
 				pipe = nil
 				if !st.sleep(reopenDelay) {
 					return
@@ -795,7 +800,9 @@ func (st *stream) videoLoop() {
 			st.dropped.Add(1)
 			continue
 		case errors.Is(err, capture.ErrAccessLost):
-			st.h.logf("planck: capture access lost; reopening")
+			if line, ok := st.reopenLog.note("capture access lost; reopening", time.Now()); ok {
+				st.h.logf("planck: %s", line)
+			}
 			pipe.Close()
 			pipe = nil
 			continue
@@ -808,6 +815,7 @@ func (st *stream) videoLoop() {
 			}
 			continue
 		}
+		st.reopenLog.reset()
 		if inf := pipe.Info(); inf.Width != picW || inf.Height != picH {
 			// A mode switch the pipe recovered from without reopening.
 			picW, picH = inf.Width, inf.Height
@@ -1119,4 +1127,44 @@ func abs(v int) int {
 		return -v
 	}
 	return v
+}
+
+// repeatLog lets the first of a run of equal messages through, then one
+// every repeatEvery saying how many it stands for: a capture that cannot
+// reopen while UAC's secure desktop is up logs a few lines, not one a
+// second.
+type repeatLog struct {
+	seen map[string]*repeated
+}
+
+type repeated struct {
+	n     int
+	since time.Time
+}
+
+const repeatEvery = 30 * time.Second
+
+func (r *repeatLog) note(msg string, now time.Time) (string, bool) {
+	if r.seen == nil {
+		r.seen = map[string]*repeated{}
+	}
+	e := r.seen[msg]
+	if e == nil {
+		r.seen[msg] = &repeated{since: now}
+		return msg, true
+	}
+	e.n++
+	if now.Sub(e.since) < repeatEvery {
+		return "", false
+	}
+	line := fmt.Sprintf("%s (%d times in %v)", msg, e.n, now.Sub(e.since).Round(time.Second))
+	e.n, e.since = 0, now
+	return line, true
+}
+
+// reset forgets the run: the video loop delivered a frame.
+func (r *repeatLog) reset() {
+	if len(r.seen) > 0 {
+		clear(r.seen)
+	}
 }

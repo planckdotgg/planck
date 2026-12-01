@@ -326,3 +326,38 @@ func TestNewSinkForHDRSwitch(t *testing.T) {
 		t.Error("a resize alone reopened the sink")
 	}
 }
+
+// TestRepeatLog: a reopen failure that repeats every second logs once, then
+// once per repeatEvery with its count; a different message or a delivered
+// frame logs again at once.
+func TestRepeatLog(t *testing.T) {
+	var r repeatLog
+	t0 := time.Unix(0, 0)
+	logged := 0
+	for i := range 60 {
+		if _, ok := r.note("video: HRESULT 0x80070005", t0.Add(time.Duration(i)*time.Second)); ok {
+			logged++
+		}
+	}
+	if logged != 2 {
+		t.Errorf("60 failures a second apart logged %d lines, want 2", logged)
+	}
+	line, ok := r.note("video: HRESULT 0x80070005", t0.Add(61*time.Second))
+	if ok {
+		t.Errorf("logged %q again within repeatEvery", line)
+	}
+	if _, ok := r.note("video: HRESULT 0x887a0004", t0.Add(61*time.Second)); !ok {
+		t.Error("a new failure was not logged")
+	}
+	r.reset()
+	if _, ok := r.note("video: HRESULT 0x80070005", t0.Add(62*time.Second)); !ok {
+		t.Error("a failure after a frame was not logged")
+	}
+	if line, ok := r.note("x", t0); !ok || line != "x" {
+		t.Errorf("first note %q %v", line, ok)
+	}
+	r.note("x", t0.Add(time.Second))
+	if line, ok := r.note("x", t0.Add(repeatEvery)); !ok || !strings.Contains(line, "2 times") {
+		t.Errorf("summary %q %v", line, ok)
+	}
+}
