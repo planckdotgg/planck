@@ -23,21 +23,17 @@ const StopEventEnv = "PLANCK_HOST_STOP_EVENT"
 const (
 	noConsoleSession = 0xFFFFFFFF
 	tokenSessionID   = 12 // TokenSessionId
-	logMaxBytes      = 16 << 20
 )
 
 // ConsoleLauncher starts Exe with Args as LocalSystem in the console
 // session, on its interactive desktop (winsta0\default), with no window,
-// in a job object that kills the worker when the service goes. Its output
-// goes to LogPath.
+// each worker in its own job object that kills it when the job handle
+// closes. The worker inherits no handles: a session 0 handle means nothing
+// in another session, so the worker opens its own log (planck-host run
+// -log-file).
 type ConsoleLauncher struct {
-	Exe     string
-	Args    []string
-	LogPath string
-
-	once   sync.Once
-	job    windows.Handle
-	jobErr error
+	Exe  string
+	Args []string
 }
 
 func (l *ConsoleLauncher) ConsoleSession() (uint32, bool) {
@@ -45,32 +41,22 @@ func (l *ConsoleLauncher) ConsoleSession() (uint32, bool) {
 	return sid, sid != noConsoleSession
 }
 
-// Close kills any worker still in the job.
-func (l *ConsoleLauncher) Close() {
-	if l.job != 0 {
-		windows.CloseHandle(l.job)
-		l.job = 0
+// newJob is a job that kills its processes when its last handle closes.
+// Children may break away, as Sunshine's do, so a game the worker starts
+// does not die with it.
+func newJob() (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, fmt.Errorf("CreateJobObject: %w", err)
 	}
-}
-
-func (l *ConsoleLauncher) jobObject() (windows.Handle, error) {
-	l.once.Do(func() {
-		job, err := windows.CreateJobObject(nil, nil)
-		if err != nil {
-			l.jobErr = fmt.Errorf("CreateJobObject: %w", err)
-			return
-		}
-		info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
-		info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-		if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
-			uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-			windows.CloseHandle(job)
-			l.jobErr = fmt.Errorf("SetInformationJobObject: %w", err)
-			return
-		}
-		l.job = job
-	})
-	return l.job, l.jobErr
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		windows.CloseHandle(job)
+		return 0, fmt.Errorf("SetInformationJobObject: %w", err)
+	}
+	return job, nil
 }
 
 // sessionToken is a primary copy of this process's token moved to
@@ -93,70 +79,59 @@ func sessionToken(session uint32) (windows.Token, error) {
 	return tok, nil
 }
 
-func (l *ConsoleLauncher) Start(session uint32) (Worker, error) {
-	job, err := l.jobObject()
-	if err != nil {
-		return nil, err
-	}
+func (l *ConsoleLauncher) Start(session uint32) (_ Worker, err error) {
 	tok, err := sessionToken(session)
 	if err != nil {
 		return nil, err
 	}
 	defer tok.Close()
-
-	stop, stopName, err := newStopEvent()
-	if err != nil {
+	w := &processWorker{done: make(chan struct{})}
+	defer func() {
+		if err != nil {
+			w.release()
+		}
+	}()
+	if w.job, err = newJob(); err != nil {
+		return nil, err
+	}
+	var stopName string
+	if w.stop, stopName, err = newStopEvent(); err != nil {
 		return nil, err
 	}
 	env, err := tok.Environ(false)
 	if err != nil {
-		windows.CloseHandle(stop)
 		return nil, fmt.Errorf("worker environment: %w", err)
 	}
 	env = append(env, StopEventEnv+"="+stopName)
 
-	logf, err := openLog(l.LogPath)
-	if err != nil {
-		windows.CloseHandle(stop)
-		return nil, err
-	}
-	defer windows.CloseHandle(logf)
-
 	exe, err := windows.UTF16PtrFromString(l.Exe)
 	if err != nil {
-		windows.CloseHandle(stop)
 		return nil, err
 	}
 	cmd, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(append([]string{l.Exe}, l.Args...)))
 	if err != nil {
-		windows.CloseHandle(stop)
 		return nil, err
 	}
 	dir, _ := windows.UTF16PtrFromString(filepath.Dir(l.Exe))
 	desktop, _ := windows.UTF16PtrFromString(`winsta0\default`)
-	si := &windows.StartupInfo{Desktop: desktop, Flags: windows.STARTF_USESTDHANDLES, StdOutput: logf, StdErr: logf}
+	si := &windows.StartupInfo{Desktop: desktop}
 	si.Cb = uint32(unsafe.Sizeof(*si))
 	pi := &windows.ProcessInformation{}
 	block := envBlock(env)
 	flags := uint32(windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED)
-	if err := windows.CreateProcessAsUser(tok, exe, cmd, nil, nil, true, flags, &block[0], dir, si, pi); err != nil {
-		windows.CloseHandle(stop)
+	if err := windows.CreateProcessAsUser(tok, exe, cmd, nil, nil, false, flags, &block[0], dir, si, pi); err != nil {
 		return nil, fmt.Errorf("CreateProcessAsUser in session %d: %w", session, err)
 	}
 	defer windows.CloseHandle(pi.Thread)
-	if err := windows.AssignProcessToJobObject(job, pi.Process); err != nil {
+	w.proc = pi.Process
+	if err := windows.AssignProcessToJobObject(w.job, pi.Process); err != nil {
 		windows.TerminateProcess(pi.Process, 1)
-		windows.CloseHandle(pi.Process)
-		windows.CloseHandle(stop)
 		return nil, fmt.Errorf("AssignProcessToJobObject: %w", err)
 	}
 	if _, err := windows.ResumeThread(pi.Thread); err != nil {
 		windows.TerminateProcess(pi.Process, 1)
-		windows.CloseHandle(pi.Process)
-		windows.CloseHandle(stop)
 		return nil, fmt.Errorf("ResumeThread: %w", err)
 	}
-	w := &processWorker{proc: pi.Process, stop: stop, done: make(chan struct{})}
 	go w.wait()
 	return w, nil
 }
@@ -183,29 +158,6 @@ func newStopEvent() (windows.Handle, string, error) {
 	return h, name, nil
 }
 
-// openLog opens path for appending, inheritable, starting it over once
-// it passes logMaxBytes (the old one is kept as path.1).
-func openLog(path string) (windows.Handle, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return 0, err
-	}
-	if fi, err := os.Stat(path); err == nil && fi.Size() > logMaxBytes {
-		_ = os.Rename(path, path+".1")
-	}
-	p, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return 0, err
-	}
-	sa := &windows.SecurityAttributes{InheritHandle: 1}
-	sa.Length = uint32(unsafe.Sizeof(*sa))
-	h, err := windows.CreateFile(p, windows.FILE_APPEND_DATA, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, sa,
-		windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", path, err)
-	}
-	return h, nil
-}
-
 // envBlock is env as CreateProcess takes it: NUL-separated, NUL-ended
 // UTF-16.
 func envBlock(env []string) []uint16 {
@@ -221,9 +173,10 @@ func envBlock(env []string) []uint16 {
 }
 
 type processWorker struct {
-	proc, stop windows.Handle
-	done       chan struct{}
-	code       uint32
+	proc, stop, job windows.Handle
+	done            chan struct{}
+	code            uint32
+	closeOnce       sync.Once
 }
 
 func (w *processWorker) wait() {
@@ -233,7 +186,7 @@ func (w *processWorker) wait() {
 }
 
 func (w *processWorker) Done() <-chan struct{} { return w.done }
-func (w *processWorker) ExitCode() uint32     { return w.code }
+func (w *processWorker) ExitCode() uint32      { return w.code }
 
 func (w *processWorker) Stop(grace time.Duration) {
 	windows.SetEvent(w.stop)
@@ -243,8 +196,28 @@ func (w *processWorker) Stop(grace time.Duration) {
 		windows.TerminateProcess(w.proc, 1)
 		<-w.done
 	}
-	windows.CloseHandle(w.stop)
-	windows.CloseHandle(w.proc)
+}
+
+func (w *processWorker) Close() {
+	select {
+	case <-w.done:
+	default:
+		windows.TerminateProcess(w.proc, 1)
+		<-w.done
+	}
+	w.release()
+}
+
+// release closes the job, which kills anything left in it, then the
+// process and stop event handles.
+func (w *processWorker) release() {
+	w.closeOnce.Do(func() {
+		for _, h := range []windows.Handle{w.job, w.proc, w.stop} {
+			if h != 0 {
+				windows.CloseHandle(h)
+			}
+		}
+	})
 }
 
 // WaitStop calls stop once the event StopEventEnv names is set. It does

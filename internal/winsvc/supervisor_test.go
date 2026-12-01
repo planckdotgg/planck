@@ -64,10 +64,11 @@ type fakeWorker struct {
 	mu      sync.Mutex
 	stopped bool
 	grace   time.Duration
+	closes  int
 }
 
 func (w *fakeWorker) Done() <-chan struct{} { return w.done }
-func (w *fakeWorker) ExitCode() uint32     { return w.code }
+func (w *fakeWorker) ExitCode() uint32      { return w.code }
 func (w *fakeWorker) exit(code uint32) {
 	w.code = code
 	w.once.Do(func() { close(w.done) })
@@ -77,6 +78,16 @@ func (w *fakeWorker) Stop(grace time.Duration) {
 	w.stopped, w.grace = true, grace
 	w.mu.Unlock()
 	w.exit(0)
+}
+func (w *fakeWorker) Close() {
+	w.mu.Lock()
+	w.closes++
+	w.mu.Unlock()
+}
+func (w *fakeWorker) closeCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.closes
 }
 func (w *fakeWorker) wasStopped() bool {
 	w.mu.Lock()
@@ -296,5 +307,34 @@ func TestSupervisorStopsWorkerOnShutdown(t *testing.T) {
 	}
 	if n := l.startCount(); n != 1 {
 		t.Fatalf("%d starts", n)
+	}
+}
+
+// TestSupervisorClosesEveryWorker: each worker is closed exactly once,
+// whether it crashed, was moved to another session, or was stopped with the
+// service, so no process, job or event handle outlives it.
+func TestSupervisorClosesEveryWorker(t *testing.T) {
+	l := newFakeLauncher(1)
+	h := startHarness(t, l)
+	var all []*fakeWorker
+	w := h.worker()
+	all = append(all, w)
+	for _, d := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		w.exit(1)
+		h.timer()
+		h.clock.advance(d)
+		w = h.worker()
+		all = append(all, w)
+	}
+	l.setConsole(2, false)
+	h.events <- SessionChanged
+	w = h.worker()
+	all = append(all, w)
+	h.cancel()
+	<-h.done
+	for i, w := range all {
+		if n := w.closeCount(); n != 1 {
+			t.Fatalf("worker %d closed %d times, want 1", i, n)
+		}
 	}
 }

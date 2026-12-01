@@ -39,8 +39,7 @@ func serviceMain(args []string, errOut io.Writer) int {
 			logger.SetOutput(f)
 		}
 	}
-	l := &winsvc.ConsoleLauncher{Exe: exe, Args: append([]string{"run", "-config", *dir}, fs.Args()...), LogPath: logPath}
-	defer l.Close()
+	l := &winsvc.ConsoleLauncher{Exe: exe, Args: append([]string{"run", "-config", *dir, "-log-file", logPath}, fs.Args()...)}
 	if err := winsvc.RunService(winsvc.ServiceName, winsvc.NewSupervisor(l, logger.Printf)); err != nil {
 		logger.Printf("planck-host service: %v", err)
 		return 1

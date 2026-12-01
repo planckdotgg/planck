@@ -53,6 +53,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "planck-host:", err)
 		os.Exit(2)
 	}
+	if o.logFile != "" {
+		if err := redirectOutput(o.logFile); err != nil {
+			fmt.Fprintln(os.Stderr, "planck-host:", err)
+			os.Exit(1)
+		}
+	}
 	if err := run(o); err != nil {
 		fmt.Fprintln(os.Stderr, "planck-host:", err)
 		os.Exit(1)
@@ -68,6 +74,8 @@ type options struct {
 	setName *string
 	// noTelemetry turns anonymous usage telemetry off for this run.
 	noTelemetry bool
+	// logFile, when set, takes stdout, stderr and the log package.
+	logFile string
 }
 
 func parseConfig(args []string, out io.Writer) (session.HostConfig, time.Duration, error) {
@@ -116,6 +124,7 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	fs.BoolVar(&cfg.Synth, "synth", false, "stream a generated test pattern at -width x -height and -fps instead of a display")
 	fs.BoolVar(&cfg.InputTrace, "input-trace", false, "trace input and the cursor to the config directory's logs/input-trace-host-*.jsonl for every session (also "+inputtrace.Env+"=1); without it the host traces while a client asks")
 	fs.BoolVar(&o.noTelemetry, "no-telemetry", false, "send no anonymous usage telemetry this run (Settings › General, or \"telemetryEnabled\": false in client.json, turns it off for good)")
+	fs.StringVar(&o.logFile, "log-file", "", "append all output to this file, started over past 16 MB (the service's worker uses it)")
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return o, err

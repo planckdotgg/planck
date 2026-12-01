@@ -33,6 +33,9 @@ type Worker interface {
 	// Stop asks the worker to stop, waits up to grace for it to exit, and
 	// then terminates it. It returns once the worker has exited.
 	Stop(grace time.Duration)
+	// Close releases the worker's handles, terminating it if it still
+	// runs. The supervisor calls it once for every worker it started.
+	Close()
 }
 
 // Event is a change the service control manager reported.
@@ -122,6 +125,7 @@ func (s *Supervisor) Run(ctx context.Context, events <-chan Event) {
 		}
 		s.logf("planck-host service: stopping the host in session %d: %s", session, why)
 		w.Stop(s.Grace)
+		w.Close()
 		w = nil
 	}
 	start()
@@ -137,6 +141,7 @@ func (s *Supervisor) Run(ctx context.Context, events <-chan Event) {
 		case <-done:
 			code := w.ExitCode()
 			ran := now().Sub(started)
+			w.Close()
 			w = nil
 			if ran >= s.StableAfter {
 				backoff = s.MinBackoff
