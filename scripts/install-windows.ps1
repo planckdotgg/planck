@@ -13,7 +13,9 @@
 #            -ServiceConfig, open to SYSTEM and Administrators only; host.json, the
 #            identity and the pairings are copied there from %APPDATA%\planck once,
 #            never overwriting, and the old folder is left for rollback. Any
-#            "Planck Host" Scheduled Task is removed. Logs: -ServiceConfig\logs.
+#            "Planck Host" Scheduled Task is removed once the service's host serves
+#            (it writes -ServiceConfig\host.ready); if it does not within 30 s,
+#            the task is started again. Logs: -ServiceConfig\logs.
 #   task     planck-host.exe runs from a Scheduled Task (-HostTaskName) as the
 #            current user through run-host.cmd, with no elevation. UAC prompts
 #            and the lock screen do not stream in this mode.
@@ -153,6 +155,29 @@ function Stop-HostService {
     return $svc
 }
 
+# Wait-HostReady waits until the service runs and its worker has bound its
+# listener: planck-host run writes host.ready with its PID once it serves.
+# The PID must still be alive a moment later, so a worker that binds and
+# then dies does not count. It returns the worker's PID, or 0 on timeout.
+function Wait-HostReady([string]$marker, [int]$seconds) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        $text = Get-Content -LiteralPath $marker -Raw -ErrorAction SilentlyContinue
+        $workerPid = 0
+        if ($svc -and $svc.Status -eq 'Running' -and $text -and [int]::TryParse($text.Trim(), [ref]$workerPid) -and
+            (Get-Process -Id $workerPid -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Seconds 2
+            if ((Get-Process -Id $workerPid -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $marker) -and
+                (Get-Service -Name $ServiceName).Status -eq 'Running') {
+                return $workerPid
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    return 0
+}
+
 function Remove-HostService {
     if (Stop-HostService) {
         Write-Host "==> removing service $ServiceName"
@@ -259,8 +284,11 @@ try {
     Copy-Item THIRD_PARTY_NOTICES.md $InstallDir -Force
 
     if ($HostMode -eq 'service') {
-        # The legacy task and its files stay until the service runs, so a
-        # failed migration or service start can bring the task back.
+        # The legacy task and its files stay until the service's worker
+        # serves, so a failed migration, service start or host start can
+        # bring the task back.
+        $readyMarker = Join-Path $ServiceConfig 'host.ready'
+        $readySeconds = 30
         $hadTask = [bool](Get-ScheduledTask -TaskName $HostTaskName -ErrorAction SilentlyContinue)
         $hadService = [bool](Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)
         try {
@@ -288,15 +316,24 @@ try {
             Invoke-Checked "restart $ServiceName on failure" {
                 Invoke-Native 'sc.exe' @('failure', $ServiceName, 'reset=', '86400', 'actions=', 'restart/5000/restart/5000/restart/30000')
             }
+            Remove-Item -LiteralPath $readyMarker -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $readyMarker) { throw "could not remove the stale $readyMarker" }
             Write-Host "==> start service $ServiceName"
             Start-Service -Name $ServiceName
             (Get-Service -Name $ServiceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+            Write-Host "==> wait up to $readySeconds s for the host to serve"
+            $workerPid = Wait-HostReady $readyMarker $readySeconds
+            if (-not $workerPid) {
+                throw "service $ServiceName runs, but its host did not start serving within $readySeconds s; see $(Join-Path $ServiceConfig 'logs')"
+            }
+            Write-Host "==> host serving (pid $workerPid)"
         } catch {
             if ($hadTask) {
-                Write-Host "==> the service did not start; going back to task $HostTaskName"
-                if (-not $hadService) {
-                    try { Remove-HostService } catch { Write-Warning "could not remove service ${ServiceName}: $_" }
-                }
+                Write-Host "==> the service's host did not start; going back to task $HostTaskName"
+                try {
+                    if ($hadService) { Stop-HostService | Out-Null } else { Remove-HostService }
+                } catch { Write-Warning "could not stop service ${ServiceName}: $_" }
+                Stop-ProcessesUnder 'planck-host.exe' @($ServiceDir)
                 schtasks /Run /TN $HostTaskName 2>&1 | Out-Null
             }
             throw

@@ -59,7 +59,7 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	if err := run(o); err != nil {
+	if err := run(context.Background(), o); err != nil {
 		fmt.Fprintln(os.Stderr, "planck-host:", err)
 		os.Exit(1)
 	}
@@ -254,11 +254,22 @@ func hostPolicy(set map[string]bool, codec, chroma, bitDepth, res, vddMode, vddG
 	return o, nil
 }
 
-func run(o options) error {
+func run(ctx context.Context, o options) error {
 	cfg, statsEvery := o.cfg, o.statsEvery
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	winsvc.WaitStop(stop)
+	if cfg.ConfigDir == "" {
+		d, err := config.Dir()
+		if err != nil {
+			return err
+		}
+		cfg.ConfigDir = d
+	}
+	ready, err := clearReady(cfg.ConfigDir)
+	if err != nil {
+		return fmt.Errorf("remove stale %s: %w", readyFile, err)
+	}
 	cfg.Logf = log.Printf
 	tel, telOn := hostTelemetry(cfg.ConfigDir, o.noTelemetry)
 	defer tel.Close(2 * time.Second)
@@ -279,6 +290,10 @@ func run(o options) error {
 	if err := h.Start(ctx); err != nil {
 		return err
 	}
+	if err := ready.set(); err != nil {
+		return fmt.Errorf("write %s: %w", readyFile, err)
+	}
+	defer ready.clear()
 	tel.Launched()
 
 	source := "display"
