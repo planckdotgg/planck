@@ -373,9 +373,10 @@ func (st *stream) restream(p *defaults.ResolvedProfile, next VideoParams, pipe *
 }
 
 // hdrSettler is a VideoPipe that asks fn, before its encoder opens, to
-// settle the HDR10 its frames ask for (sourcePipe).
+// settle the HDR10 its frames ask for, and publishes the stream switch fn
+// plans only once its encoder is open (sourcePipe).
 type hdrSettler interface {
-	settleHDR(fn func(want bool, why string) bool)
+	settleHDR(fn func(want bool, why string) (bool, func() bool))
 }
 
 // encodeGate is a VideoPipe that runs fn after it captured a picture and
@@ -387,18 +388,32 @@ type encodeGate interface {
 // hdrCaptured8Bit is why a stream the profile settled as HDR10 is SDR.
 const hdrCaptured8Bit = "the host captured its HDR desktop 8-bit"
 
-// followEncoder gives the client the HDR10 the host's frames ask for when
-// it differs from the stream's: the desktop went into or out of HDR, or an
-// HDR desktop is captured 8-bit. It runs before the encoder's first
-// picture, so every frame of the new epoch is the encoder's. It reports
-// whether the stream changed; a client that cannot follow a switch keeps
-// the stream it has.
-func (st *stream) followEncoder(hdr10 bool, why string) bool {
-	if st.profile == nil || st.profile.HDR10 == hdr10 {
-		return false
+// planHDR settles the HDR10 the host's frames ask for against the
+// client's stream: the desktop went into or out of HDR, or an HDR desktop
+// is captured 8-bit. It returns the HDR10 the stream will carry and, when
+// that differs from the stream's, publish, which switches the stream. It
+// changes nothing itself: the pipe calls publish once its encoder is open
+// for the new stream, before the encoder's first picture, so every frame
+// of the new epoch is the encoder's. A client that cannot follow a switch
+// keeps the stream it has.
+func (st *stream) planHDR(hdr10 bool, why string) (bool, func() bool) {
+	if st.profile == nil {
+		return hdr10, nil
+	}
+	if st.profile.HDR10 == hdr10 {
+		return hdr10, nil
 	}
 	if st.sess.PeerFeatures()&wire.FeatureStreamSwitch == 0 {
 		st.h.logf("planck: the frames ask for HDR10 %v, but the client cannot follow a stream switch", hdr10)
+		return st.profile.HDR10, nil
+	}
+	return hdr10, func() bool { return st.followEncoder(hdr10, why) }
+}
+
+// followEncoder switches the client's stream to hdr10 and reports whether
+// it did.
+func (st *stream) followEncoder(hdr10 bool, why string) bool {
+	if st.profile == nil || st.profile.HDR10 == hdr10 {
 		return false
 	}
 	p := *st.profile
@@ -432,13 +447,6 @@ func (st *stream) paramsFor(p *defaults.ResolvedProfile) VideoParams {
 		v.HDR10 = p.HDR10
 	}
 	return v
-}
-
-// streamHDR10 is the HDR10 the client's stream carries now.
-func (st *stream) streamHDR10() bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.profile != nil && st.profile.HDR10
 }
 
 // requestDisplay leaves the host display the client asked for to the
@@ -727,14 +735,18 @@ func (st *stream) videoLoop() {
 				continue
 			}
 			if w, ok := pipe.(hdrSettler); ok {
-				w.settleHDR(func(want bool, why string) bool {
-					if st.followEncoder(want, why) {
+				w.settleHDR(func(want bool, why string) (bool, func() bool) {
+					hdr, publish := st.planHDR(want, why)
+					if publish == nil {
+						return hdr, nil
+					}
+					return hdr, func() bool {
+						if !publish() {
+							return false
+						}
 						out.epoch = st.epoch
+						return true
 					}
-					if st.profile == nil {
-						return want
-					}
-					return st.streamHDR10()
 				})
 			}
 			if g, ok := pipe.(encodeGate); ok {

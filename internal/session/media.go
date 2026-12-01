@@ -118,9 +118,10 @@ type sourcePipe struct {
 	// openEnc opens the encoder, encode.Open when nil.
 	openEnc func(encode.Config, ...gpu.Device) (encode.Encoder, error)
 	// settle hears the HDR10 the frames ask for, and why, when that
-	// changes, before the encoder opens for them; it returns the HDR10 the
-	// stream carries.
-	settle func(want bool, why string) bool
+	// changes, before the encoder opens for them. It returns the HDR10 the
+	// stream will carry and, when that takes a stream switch, publish,
+	// which sends it and reports whether it did; it has no other effect.
+	settle func(want bool, why string) (bool, func() bool)
 	// want and hdr are the last HDR10 asked for and the one settled.
 	want, hdr bool
 	// gate runs between a picture's capture and its encode; true forces a
@@ -172,7 +173,7 @@ func (p *sourcePipe) next(timeout time.Duration, forceKey bool, dst []byte, emit
 	if a, ok := p.src.(interface{ AccumulatedFrames() int }); ok {
 		p.st.Accum = a.AccumulatedFrames()
 	}
-	hdr, err := p.prepare(&f)
+	hdr, done, err := p.prepare(&f)
 	if err != nil {
 		return encode.Packet{}, 0, false, err
 	}
@@ -180,6 +181,9 @@ func (p *sourcePipe) next(timeout time.Duration, forceKey bool, dst []byte, emit
 		if err := p.openEncoder(f, hdr); err != nil {
 			return encode.Packet{}, 0, false, err
 		}
+		forceKey = true
+	}
+	if done != nil && done() {
 		forceKey = true
 	}
 	if p.gate != nil && p.gate() {
@@ -301,27 +305,39 @@ func (p *sourcePipe) wantHDR(f capture.Frame) (bool, string) {
 	return true, hdrOn
 }
 
-// prepare settles the HDR10 f is encoded with and converts f for it: a
-// change of the desktop's HDR state goes to settle once, not per frame.
-func (p *sourcePipe) prepare(f *capture.Frame) (bool, error) {
+// prepare converts f for the HDR10 it is encoded with, and returns that
+// HDR10. On a change of the desktop's HDR state it asks settle once what
+// the stream will carry; done, when not nil, then records the change and
+// publishes the stream switch settle planned. The caller runs done only
+// once the encoder for f is open, so the client never hears of a stream
+// the host failed to convert or encode for; it reports whether a switch
+// went out. A failure leaves the change to be settled again on the next
+// frame.
+func (p *sourcePipe) prepare(f *capture.Frame) (hdr bool, done func() bool, err error) {
 	want, why := p.wantHDR(*f)
+	settled := p.hdr
 	if p.enc == nil || want != p.want {
-		p.want, p.hdr = want, want
+		settled = want
+		var publish func() bool
 		if p.settle != nil {
-			p.hdr = p.settle(want, why)
+			settled, publish = p.settle(want, why)
+		}
+		done = func() bool {
+			p.want, p.hdr = want, settled
+			return publish != nil && publish()
 		}
 	}
-	hdr := p.hdr
+	hdr = settled
 	if c, ok := p.src.(frameConverter); ok {
 		out, err := c.Convert(*f, hdr)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		*f = out
 	} else if hdr && f.Format != capture.FormatRGB10A2 {
 		hdr = false
 	}
-	return hdr, nil
+	return hdr, done, nil
 }
 
 func (p *sourcePipe) openEncoder(f capture.Frame, hdr bool) error {
@@ -357,7 +373,9 @@ func (p *sourcePipe) openEncoder(f capture.Frame, hdr bool) error {
 	return nil
 }
 
-func (p *sourcePipe) settleHDR(fn func(want bool, why string) bool) { p.settle = fn }
+func (p *sourcePipe) settleHDR(fn func(want bool, why string) (bool, func() bool)) {
+	p.settle = fn
+}
 
 func (p *sourcePipe) gateEncode(fn func() bool) { p.gate = fn }
 
