@@ -70,21 +70,29 @@ func TestSyncDesktopNeverLeaks(t *testing.T) {
 }
 
 // TestSyncThreadDesktopHandles: syncing a thread already on the input
-// desktop many times leaves the process's handle count where it was.
+// desktop many times does not grow the process's handle count by a handle
+// per sync. The bound leaves room for the few handles the Go runtime and
+// the OS open in the background (CI saw +5 over 200 syncs); a leak adds
+// 200.
 func TestSyncThreadDesktopHandles(t *testing.T) {
+	const syncs, slack = 200, 50
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if err := SyncThreadDesktop(); err != nil {
-		t.Skipf("no input desktop here: %v", err)
+	for range 10 {
+		if err := SyncThreadDesktop(); err != nil {
+			t.Skipf("no input desktop here: %v", err)
+		}
 	}
 	before := handleCount(t)
-	for range 200 {
+	for range syncs {
 		if err := SyncThreadDesktop(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if after := handleCount(t); after > before+2 {
-		t.Fatalf("handles %d -> %d over 200 syncs", before, after)
+	after := handleCount(t)
+	t.Logf("handles %d -> %d over %d syncs", before, after, syncs)
+	if after > before+slack {
+		t.Fatalf("handles %d -> %d over %d syncs", before, after, syncs)
 	}
 }
 
