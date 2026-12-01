@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -126,11 +127,63 @@ func TestMigrateConfigNoSource(t *testing.T) {
 // where host.json says.
 func TestMovePathsKeepsOtherLocations(t *testing.T) {
 	in := []byte(`{"certPath":"/elsewhere/cert.pem","keyPath":"/elsewhere/key.pem"}`)
-	out, err := movePaths(in, "/home/u/planck", "/srv/planck")
-	if err != nil || string(out) != string(in) {
-		t.Fatalf("%s, %v", out, err)
+	out, names, err := movePaths(in, "/home/u/planck", "/srv/planck")
+	if err != nil || string(out) != string(in) || names != [2]string{} {
+		t.Fatalf("%s, %q, %v", out, names, err)
 	}
-	if _, err := movePaths([]byte("not json"), "a", "b"); err == nil {
+	if _, _, err := movePaths([]byte("not json"), "a", "b"); err == nil {
 		t.Error("a broken host.json migrated")
+	}
+}
+
+// TestMigrateConfigCustomIdentityNames: a host.json that names its own
+// certificate and key files gets those files copied, and its paths point
+// at the copies.
+func TestMigrateConfigCustomIdentityNames(t *testing.T) {
+	noLock(t)
+	from, to := t.TempDir(), filepath.Join(t.TempDir(), "host")
+	hostJSON, _ := json.Marshal(map[string]any{
+		"hostID": "abc", "certPath": filepath.Join(from, "custom-cert.pem"), "keyPath": filepath.Join(from, "custom-key.pem"),
+	})
+	writeFiles(t, from, map[string]string{"host.json": string(hostJSON), "custom-cert.pem": "CERT", "custom-key.pem": "KEY"})
+	m, err := MigrateConfig(from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"host.json", "custom-cert.pem", "custom-key.pem"}; !slices.Equal(m.Copied, want) ||
+		!slices.Equal(m.Missing, []string{"paired-clients.json"}) {
+		t.Fatalf("migration %+v", m)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(to, "host.json"))), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg["certPath"] != filepath.Join(to, "custom-cert.pem") || cfg["keyPath"] != filepath.Join(to, "custom-key.pem") {
+		t.Errorf("identity paths %v, %v", cfg["certPath"], cfg["keyPath"])
+	}
+	if read(t, filepath.Join(to, "custom-cert.pem")) != "CERT" || read(t, filepath.Join(to, "custom-key.pem")) != "KEY" {
+		t.Error("identity files not copied")
+	}
+	for _, n := range []string{"host-cert.pem", "host-key.pem"} {
+		if _, err := os.Stat(filepath.Join(to, n)); !os.IsNotExist(err) {
+			t.Errorf("%s appeared: %v", n, err)
+		}
+	}
+}
+
+// TestMigrateConfigMissingIdentityFile: when host.json names a key that is
+// not there, migration fails and writes nothing, not even the directory.
+func TestMigrateConfigMissingIdentityFile(t *testing.T) {
+	noLock(t)
+	from, to := t.TempDir(), filepath.Join(t.TempDir(), "host")
+	hostJSON, _ := json.Marshal(map[string]any{
+		"certPath": filepath.Join(from, "custom-cert.pem"), "keyPath": filepath.Join(from, "custom-key.pem"),
+	})
+	writeFiles(t, from, map[string]string{"host.json": string(hostJSON), "custom-cert.pem": "CERT", "paired-clients.json": "{}"})
+	if _, err := MigrateConfig(from, to); err == nil || !strings.Contains(err.Error(), "custom-key.pem") {
+		t.Fatalf("err = %v, want one naming custom-key.pem", err)
+	}
+	if _, err := os.Stat(to); !os.IsNotExist(err) {
+		t.Fatalf("destination touched: %v", err)
 	}
 }
