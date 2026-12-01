@@ -26,6 +26,12 @@ func TestDuplicateOutput1Primary(t *testing.T) {
 		t.Skipf("no display: %v", err)
 	}
 	defer out.Release()
+	if adapter.Software {
+		// CI runners have only Microsoft Basic Render Driver, which makes
+		// no D3D11 device for duplication (DXGI_ERROR_UNSUPPORTED). On a
+		// real GPU that error is the bug this test is for.
+		t.Skipf("primary display on the software adapter %s", adapter.Name)
+	}
 	o5, err := out.QueryInterface(&win.IID_IDXGIOutput5)
 	if err != nil {
 		t.Skipf("no IDXGIOutput5: %v", err)
