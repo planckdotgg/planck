@@ -2,25 +2,51 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 [options]
 #
-# The exes are built into a temporary folder, then copied into -InstallDir.
-# A running planck-client.exe from -InstallDir is stopped first. Unless
-# -NoHostTask is given, planck-host.exe runs from a Scheduled Task (-HostTaskName)
-# started as the current user through run-host.cmd, so it outlives this shell.
+# The exes are built into a temporary folder; planck-client.exe is copied into
+# -InstallDir, and a running one from there is stopped first. How the host runs
+# is -HostMode:
+#
+#   service  (default; needs an elevated shell) planck-host.exe goes to
+#            -ServiceDir and runs as the -ServiceName Windows service. The service
+#            starts the host as LocalSystem in the console session, so it can show
+#            and answer UAC prompts and the lock screen. Its config is
+#            -ServiceConfig, open to SYSTEM and Administrators only; host.json, the
+#            identity and the pairings are copied there from %APPDATA%\planck once,
+#            never overwriting, and the old folder is left for rollback. Any
+#            "Planck Host" Scheduled Task is removed. Logs: -ServiceConfig\logs.
+#   task     planck-host.exe runs from a Scheduled Task (-HostTaskName) as the
+#            current user through run-host.cmd, with no elevation. UAC prompts
+#            and the lock screen do not stream in this mode.
+#   none     leave the host alone (-NoHostTask is the same).
 #
 #   -InstallDir           default $env:LOCALAPPDATA\Programs\Planck
+#   -ServiceDir           default $env:ProgramFiles\Planck
+#   -ServiceConfig        default $env:ProgramData\Planck\host
+#   -ServiceName          default PlanckHost
 #   -NoShortcut           no Start Menu shortcut
 #   -HostTaskName         default "Planck Host"
 #   -HostArgs             planck-host arguments, default none: the built-in ports 41000-41002
-#   -NoHostTask           leave the Scheduled Task and any running planck-host.exe alone
+#   -EnableSAS            let services send Ctrl+Alt+Del (sets the SoftwareSASGeneration
+#                         policy to 1); off by default, as it changes machine policy
+#   -Uninstall            remove the service, the task, the exes and the shortcut; builds nothing
+#   -PurgeConfig          with -Uninstall, also delete -ServiceConfig (never %APPDATA%\planck)
 #   -LaunchClient         start planck-client.exe afterwards
 #   -RegenerateResources  run `go run .\scripts\winres generate` even if the .syso files exist
 #   -SignCert, -SignPassword  sign both exes with signtool (a .pfx file and its password)
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\Planck'),
+    [ValidateSet('service', 'task', 'none')]
+    [string]$HostMode = 'service',
+    [string]$ServiceDir = (Join-Path $env:ProgramFiles 'Planck'),
+    [string]$ServiceConfig = (Join-Path $env:ProgramData 'Planck\host'),
+    [string]$ServiceName = 'PlanckHost',
     [switch]$NoShortcut,
     [string]$HostTaskName = 'Planck Host',
     [string]$HostArgs = '',
     [switch]$NoHostTask,
+    [switch]$EnableSAS,
+    [switch]$Uninstall,
+    [switch]$PurgeConfig,
     [switch]$LaunchClient,
     [switch]$RegenerateResources,
     [string]$SignCert = $env:PLANCK_SIGN_CERT,
@@ -53,7 +79,87 @@ function Stop-ProcessesUnder([string]$name, [string[]]$dirs) {
     while ((Get-ProcessesUnder $name $dirs) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
 }
 
+function Test-Elevated {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Assert-Elevated([string]$why) {
+    if (-not (Test-Elevated)) { throw "$why needs an elevated PowerShell (Run as administrator)." }
+}
+
+function Stop-HostTask {
+    $task = Get-ScheduledTask -TaskName $HostTaskName -ErrorAction SilentlyContinue
+    $dirs = @()
+    if ($task) {
+        foreach ($a in $task.Actions) {
+            if ("$($a.Arguments)" -match '(?i)([A-Za-z]:\\[^"]*?)\\run-host\.cmd') { $dirs += $Matches[1] }
+        }
+        Write-Host "==> stopping task $HostTaskName"
+        schtasks /End /TN $HostTaskName 2>&1 | Out-Null
+    }
+    return , $dirs
+}
+
+function Remove-HostTask {
+    if (Get-ScheduledTask -TaskName $HostTaskName -ErrorAction SilentlyContinue) {
+        Write-Host "==> removing task $HostTaskName"
+        Unregister-ScheduledTask -TaskName $HostTaskName -Confirm:$false
+    }
+}
+
+function Stop-HostService {
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne 'Stopped') {
+        Write-Host "==> stopping service $ServiceName"
+        Stop-Service -Name $ServiceName -Force
+        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    }
+    return $svc
+}
+
+function Remove-HostService {
+    if (Stop-HostService) {
+        Write-Host "==> removing service $ServiceName"
+        sc.exe delete $ServiceName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe delete $ServiceName failed (exit $LASTEXITCODE)" }
+    }
+}
+
+if ($NoHostTask) { $HostMode = 'none' }
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+$ServiceDir = [System.IO.Path]::GetFullPath($ServiceDir)
+$ServiceConfig = [System.IO.Path]::GetFullPath($ServiceConfig)
+$hasService = [bool](Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)
+
+if ($Uninstall) {
+    if ($hasService -or (Test-Path $ServiceDir)) { Assert-Elevated 'Removing the Planck Host service' }
+    Remove-HostService
+    $dirs = Stop-HostTask
+    Remove-HostTask
+    Stop-ProcessesUnder 'planck-host.exe' (@($InstallDir, $ServiceDir) + $dirs)
+    Stop-ProcessesUnder 'planck-client.exe' @($InstallDir)
+    foreach ($f in @('planck-client.exe', 'planck-host.exe', 'run-host.cmd', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md')) {
+        Remove-Item (Join-Path $InstallDir $f) -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $ServiceDir) {
+        Remove-Item (Join-Path $ServiceDir 'planck-host.exe') -Force -ErrorAction SilentlyContinue
+        if (-not (Get-ChildItem $ServiceDir -Force)) { Remove-Item $ServiceDir -Force }
+    }
+    Remove-Item (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Planck.lnk') -Force -ErrorAction SilentlyContinue
+    if ($PurgeConfig -and (Test-Path $ServiceConfig)) {
+        Write-Host "==> deleting $ServiceConfig"
+        Remove-Item -Recurse -Force $ServiceConfig
+    }
+    Write-Host "==> uninstalled; $(Join-Path $env:APPDATA 'planck') is left as it was"
+    return
+}
+
+if ($HostMode -eq 'service') { Assert-Elevated '-HostMode service' }
+if ($HostMode -eq 'task' -and $hasService) {
+    Assert-Elevated "Switching to -HostMode task removes the $ServiceName service and"
+}
+if ($EnableSAS) { Assert-Elevated '-EnableSAS' }
 if ($InstallDir -match '[%"&|<>^!]') {
     throw "-InstallDir '$InstallDir' contains one of % `" & | < > ^ !. cmd.exe expands or interprets them in run-host.cmd, and they break the shortcut target. Choose a path without those characters."
 }
@@ -105,25 +211,43 @@ try {
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     Stop-ProcessesUnder 'planck-client.exe' @($InstallDir)
 
-    if (-not $NoHostTask) {
-        $searchDirs = @($InstallDir)
-        $task = Get-ScheduledTask -TaskName $HostTaskName -ErrorAction SilentlyContinue
-        if ($task) {
-            foreach ($a in $task.Actions) {
-                if ("$($a.Arguments)" -match '(?i)([A-Za-z]:\\[^"]*?)\\run-host\.cmd') { $searchDirs += $Matches[1] }
-            }
-            Write-Host "==> stopping task $HostTaskName"
-            schtasks /End /TN $HostTaskName 2>&1 | Out-Null
-        }
+    if ($HostMode -ne 'none') {
+        $searchDirs = @($InstallDir, $ServiceDir) + (Stop-HostTask)
+        Stop-HostService | Out-Null
         Stop-ProcessesUnder 'planck-host.exe' $searchDirs
     }
 
     Write-Host "==> install $InstallDir"
-    Copy-Item $client, $hostExe $InstallDir -Force
+    Copy-Item $client $InstallDir -Force
+    if ($HostMode -ne 'service') { Copy-Item $hostExe $InstallDir -Force }
     Copy-Item LICENSE (Join-Path $InstallDir 'LICENSE.txt') -Force
     Copy-Item THIRD_PARTY_NOTICES.md $InstallDir -Force
 
-    if (-not $NoHostTask) {
+    if ($HostMode -eq 'service') {
+        Remove-HostTask
+        Remove-Item (Join-Path $InstallDir 'planck-host.exe'), (Join-Path $InstallDir 'run-host.cmd') -Force -ErrorAction SilentlyContinue
+        Write-Host "==> install $ServiceDir"
+        New-Item -ItemType Directory -Force $ServiceDir | Out-Null
+        $svcExe = Join-Path $ServiceDir 'planck-host.exe'
+        Copy-Item $hostExe $svcExe -Force
+        Copy-Item LICENSE (Join-Path $ServiceDir 'LICENSE.txt') -Force
+        Invoke-Checked "move the host's config to $ServiceConfig" {
+            & $svcExe migrate-config -from (Join-Path $env:APPDATA 'planck') -to $ServiceConfig
+        }
+        $bin = "`"$svcExe`" service -config `"$ServiceConfig`""
+        if ($HostArgs) { $bin += " -- $HostArgs" }
+        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+            Invoke-Checked "configure service $ServiceName" { sc.exe config $ServiceName binPath= $bin start= auto obj= LocalSystem }
+        } else {
+            Write-Host "==> service $ServiceName"
+            New-Service -Name $ServiceName -BinaryPathName $bin -DisplayName 'Planck Host' -StartupType Automatic `
+                -Description 'Streams this PC to Planck clients, including UAC prompts and the lock screen.' | Out-Null
+        }
+        Invoke-Checked "restart $ServiceName on failure" { sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/30000 }
+    }
+
+    if ($HostMode -eq 'task') {
+        Remove-HostService
         $cmdPath = Join-Path $InstallDir 'run-host.cmd'
         $lines = @(
             '@echo off',
@@ -150,7 +274,15 @@ try {
         Write-Host "==> shortcut $lnk"
     }
 
-    if (-not $NoHostTask) {
+    if ($EnableSAS) {
+        Write-Host '==> SoftwareSASGeneration = 1 (services may send Ctrl+Alt+Del)'
+        Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name SoftwareSASGeneration -Type DWord -Value 1
+    }
+    if ($HostMode -eq 'service') {
+        Write-Host "==> start service $ServiceName"
+        Start-Service -Name $ServiceName
+    }
+    if ($HostMode -eq 'task') {
         Invoke-Checked "start task $HostTaskName" { schtasks /Run /TN $HostTaskName }
     }
     if ($LaunchClient) {
