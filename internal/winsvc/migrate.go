@@ -37,12 +37,20 @@ type hostFile struct {
 // the host's private key. A file to already has is kept, never
 // overwritten, and from is left as it was, so the user's own host still
 // works if the service is removed. A copied host.json whose certificate
-// and key paths point into from points into to instead; the files it
-// names are read before anything is written, and a missing one fails the
-// migration with to untouched. host.json is written last, so it never
-// names a file that is not there yet.
+// and key paths point into from, at any depth, points at the same place
+// under to instead; one that points elsewhere keeps its path. Every file
+// host.json names is read or found before anything is written, and a
+// missing one fails the migration with to untouched. host.json is written
+// last, so it never names a file that is not there yet.
 func MigrateConfig(from, to string) (Migration, error) {
 	var m Migration
+	from, err := filepath.Abs(from)
+	if err != nil {
+		return m, err
+	}
+	if to, err = filepath.Abs(to); err != nil {
+		return m, err
+	}
 	files, err := readHostFiles(from, to)
 	if err != nil {
 		return m, err
@@ -58,7 +66,11 @@ func MigrateConfig(from, to string) (Migration, error) {
 		if !f.found {
 			continue
 		}
-		switch err := writeNew(filepath.Join(to, f.name), f.data); {
+		dst := filepath.Join(to, f.name)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return m, err
+		}
+		switch err := writeNew(dst, f.data); {
 		case errors.Is(err, fs.ErrExist):
 			kept[f.name] = true
 		case err != nil:
@@ -100,9 +112,16 @@ func readHostFiles(from, to string) ([]hostFile, error) {
 	}
 	files := []hostFile{cfg, {name: HostFiles[1]}, {name: HostFiles[2]}, {name: HostFiles[3]}}
 	if cfg.found {
-		data, names, err := movePaths(cfg.data, from, to)
+		data, names, outside, err := movePaths(cfg.data, from, to)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", filepath.Join(from, "host.json"), err)
+		}
+		for _, p := range outside {
+			if fi, err := os.Stat(p); err != nil {
+				return nil, fmt.Errorf("%s names %s: %w", filepath.Join(from, "host.json"), p, err)
+			} else if !fi.Mode().IsRegular() {
+				return nil, fmt.Errorf("%s names %s, which is not a file", filepath.Join(from, "host.json"), p)
+			}
 		}
 		files[0].data = data
 		for i, n := range names {
@@ -142,13 +161,17 @@ func writeNew(path string, data []byte) error {
 }
 
 // movePaths points host.json's certPath and keyPath at to where they name
-// a file directly in from, and returns those files' names (or "" for a
-// path left alone); any other field is kept as it is.
-func movePaths(data []byte, from, to string) ([]byte, [2]string, error) {
+// a file under from, and returns those files' paths relative to from (or
+// "" for a path left alone) and the paths left alone, which the service
+// will read where they are; any other field is kept as it is. A relative
+// path is refused: the service would resolve it against its own working
+// directory, not from.
+func movePaths(data []byte, from, to string) ([]byte, [2]string, []string, error) {
 	var names [2]string
+	var outside []string
 	var cfg map[string]json.RawMessage
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, names, err
+		return nil, names, nil, err
 	}
 	for i, k := range []string{"certPath", "keyPath"} {
 		raw, ok := cfg[k]
@@ -156,23 +179,36 @@ func movePaths(data []byte, from, to string) ([]byte, [2]string, error) {
 			continue
 		}
 		var p string
-		if json.Unmarshal(raw, &p) != nil || p == "" || !sameDir(filepath.Dir(p), from) {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, names, nil, fmt.Errorf("%s: %w", k, err)
+		}
+		if p == "" {
 			continue
 		}
-		names[i] = filepath.Base(p)
-		cfg[k], _ = json.Marshal(filepath.Join(to, names[i]))
+		if !filepath.IsAbs(p) {
+			return nil, names, nil, fmt.Errorf("%s %q is relative; make it an absolute path", k, p)
+		}
+		rel, ok := under(from, p)
+		if !ok {
+			outside = append(outside, p)
+			continue
+		}
+		names[i] = rel
+		cfg[k], _ = json.Marshal(filepath.Join(to, rel))
 	}
 	if names == [2]string{} {
-		return data, names, nil
+		return data, names, outside, nil
 	}
 	out, err := json.MarshalIndent(cfg, "", "  ")
-	return out, names, err
+	return out, names, outside, err
 }
 
-func sameDir(a, b string) bool {
-	a, b = filepath.Clean(a), filepath.Clean(b)
-	if filepath.Separator == '\\' {
-		return strings.EqualFold(a, b)
+// under returns p relative to dir when p is a path below dir. filepath.Rel
+// folds case on Windows, as the file system does.
+func under(dir, p string) (string, bool) {
+	rel, err := filepath.Rel(dir, p)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
 	}
-	return a == b
+	return rel, true
 }
