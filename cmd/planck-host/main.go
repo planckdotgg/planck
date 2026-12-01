@@ -21,6 +21,7 @@ import (
 	"github.com/planckdotgg/planck/internal/session"
 	"github.com/planckdotgg/planck/internal/telemetry"
 	"github.com/planckdotgg/planck/internal/version"
+	"github.com/planckdotgg/planck/internal/winsvc"
 	"github.com/planckdotgg/planck/pkg/config"
 	"github.com/planckdotgg/planck/pkg/defaults"
 	"github.com/planckdotgg/planck/pkg/discovery"
@@ -29,7 +30,18 @@ import (
 )
 
 func main() {
-	o, err := parseOptions(os.Args[1:], os.Stderr)
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "run":
+			args = args[1:]
+		case "service":
+			os.Exit(serviceMain(args[1:], os.Stderr))
+		case "migrate-config":
+			os.Exit(migrateMain(args[1:], os.Stdout, os.Stderr))
+		}
+	}
+	o, err := parseOptions(args, os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return
 	}
@@ -237,6 +249,7 @@ func run(o options) error {
 	cfg, statsEvery := o.cfg, o.statsEvery
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	winsvc.WaitStop(stop)
 	cfg.Logf = log.Printf
 	tel, telOn := hostTelemetry(cfg.ConfigDir, o.noTelemetry)
 	defer tel.Close(2 * time.Second)

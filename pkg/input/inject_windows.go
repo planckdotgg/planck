@@ -4,10 +4,12 @@ package input
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
 
+	"github.com/planckdotgg/planck/internal/win"
 	"github.com/planckdotgg/planck/pkg/gamepad"
 )
 
@@ -70,6 +72,9 @@ type SendInputInjector struct {
 	in inputRecord
 	// post replaces SendInput in tests, which must never move the cursor.
 	post func(*inputRecord) error
+	// resync moves the calling OS thread onto the input desktop after a
+	// send failed, for one retry; nil sends once.
+	resync func() error
 	// sent hears each mouse event posted while traceOn says so.
 	traceOn func() bool
 	sent    func(SentMouse)
@@ -144,10 +149,28 @@ func NewInjector() (*SendInputInjector, error) {
 	if err := procSendInput.Find(); err != nil {
 		return nil, fmt.Errorf("input: %w", err)
 	}
-	return &SendInputInjector{}, nil
+	return &SendInputInjector{resync: win.SyncThreadDesktop}, nil
 }
 
+// send posts s.in. SendInput fails on a thread whose desktop no longer
+// takes input: UAC's secure desktop or the lock screen came up, or went.
+// The thread then moves to the input desktop, which a LocalSystem host
+// can open, and posts once more; the switch costs nothing while sends
+// succeed.
 func (s *SendInputInjector) send() error {
+	err := s.post1()
+	if err == nil || s.resync == nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if s.resync() != nil {
+		return err
+	}
+	return s.post1()
+}
+
+func (s *SendInputInjector) post1() error {
 	if s.post != nil {
 		return s.post(&s.in)
 	}

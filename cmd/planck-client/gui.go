@@ -23,6 +23,7 @@ import (
 	"github.com/planckdotgg/planck/internal/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 	"github.com/planckdotgg/planck/internal/version"
+	"github.com/planckdotgg/planck/internal/winsvc"
 	"github.com/planckdotgg/planck/pkg/decode"
 	"github.com/planckdotgg/planck/pkg/defaults"
 	"github.com/planckdotgg/planck/pkg/phaselock"
@@ -50,8 +51,9 @@ func runGUI(o options) error {
 	var app *ui.App
 	b, err := newBackend(backendConfig{
 		dir: o.configDir, name: o.name, finder: f, tailscale: ts, openSink: video.open, inputTrace: o.inputTrace,
-		hostConfig: tracedHostConfig(appHostConfig(o.configDir, logf), o.inputTrace),
-		encoders:   localEncoders(), logf: logf, overrides: o.overrides, viewSize: video.liveSize, display: video.display, onCursor: ptr.setHost, onCursorShape: ptr.setShape,
+		hostConfig:  tracedHostConfig(appHostConfig(o.configDir, logf), o.inputTrace),
+		hostService: func() (winsvc.State, error) { return winsvc.Query(winsvc.ServiceName) },
+		encoders:    localEncoders(), logf: logf, overrides: o.overrides, viewSize: video.liveSize, display: video.display, onCursor: ptr.setHost, onCursorShape: ptr.setShape,
 		onSystemKeys: sys.setEnabled, globals: desktopShortcuts{}, openGamepads: session.OpenGamepads,
 		calibrationHints: func() calibrate.DisplayHints {
 			h := calibrate.DisplayHints{OverlayOpen: video.mode.overlay.Load()}
