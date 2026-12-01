@@ -62,6 +62,41 @@ function Invoke-Checked([string]$what, [scriptblock]$block) {
     if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" }
 }
 
+# ConvertTo-NativeArg quotes $arg so the CRT's command-line parser, which
+# sc.exe and Go programs use, reads it back as one argument unchanged.
+function ConvertTo-NativeArg([string]$arg) {
+    if ($arg -and $arg -notmatch '[\s"]') { return $arg }
+    $out = '"'
+    $slashes = 0
+    foreach ($c in $arg.ToCharArray()) {
+        if ($c -eq '\') { $slashes++; continue }
+        if ($c -eq '"') { $out += ('\' * (2 * $slashes + 1)) + '"' }
+        else { $out += ('\' * $slashes) + $c }
+        $slashes = 0
+    }
+    return $out + ('\' * (2 * $slashes)) + '"'
+}
+
+# Invoke-Native runs $exe with $argv on a command line built here, not by
+# PowerShell, whose native argument passing drops or splits embedded quotes
+# differently in Windows PowerShell 5.1 and PowerShell 7. It sets
+# $LASTEXITCODE and writes the program's output.
+function Invoke-Native([string]$exe, [string[]]$argv) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = ($argv | ForEach-Object { ConvertTo-NativeArg $_ }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $p.StandardOutput.ReadToEndAsync()
+    $stderr = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    $text = ($stdout.Result + $stderr).Trim()
+    if ($text) { Write-Host $text }
+    $global:LASTEXITCODE = $p.ExitCode
+}
+
 function Get-ProcessesUnder([string]$name, [string[]]$dirs) {
     $prefixes = $dirs | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') + '\' }
     Get-CimInstance Win32_Process -Filter "Name='$name'" | Where-Object {
@@ -224,26 +259,50 @@ try {
     Copy-Item THIRD_PARTY_NOTICES.md $InstallDir -Force
 
     if ($HostMode -eq 'service') {
+        # The legacy task and its files stay until the service runs, so a
+        # failed migration or service start can bring the task back.
+        $hadTask = [bool](Get-ScheduledTask -TaskName $HostTaskName -ErrorAction SilentlyContinue)
+        $hadService = [bool](Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)
+        try {
+            Write-Host "==> install $ServiceDir"
+            New-Item -ItemType Directory -Force $ServiceDir | Out-Null
+            $svcExe = Join-Path $ServiceDir 'planck-host.exe'
+            Copy-Item $hostExe $svcExe -Force
+            Copy-Item LICENSE (Join-Path $ServiceDir 'LICENSE.txt') -Force
+            Invoke-Checked "move the host's config to $ServiceConfig" {
+                Invoke-Native $svcExe @('migrate-config', '-from', (Join-Path $env:APPDATA 'planck'), '-to', $ServiceConfig)
+            }
+            $bin = "$(ConvertTo-NativeArg $svcExe) service -config $(ConvertTo-NativeArg $ServiceConfig)"
+            if ($HostArgs) { $bin += " -- $HostArgs" }
+            if ($hadService) {
+                Invoke-Checked "configure service $ServiceName" {
+                    Invoke-Native 'sc.exe' @('config', $ServiceName, 'binPath=', $bin, 'start=', 'auto', 'obj=', 'LocalSystem')
+                }
+            } else {
+                Write-Host "==> service $ServiceName"
+                New-Service -Name $ServiceName -BinaryPathName $bin -DisplayName 'Planck Host' -StartupType Automatic `
+                    -Description 'Streams this PC to Planck clients, including UAC prompts and the lock screen.' | Out-Null
+            }
+            $got = (Get-CimInstance Win32_Service -Filter "Name='$ServiceName'").PathName
+            if ($got -ne $bin) { throw "service $ServiceName has the command line [$got], want [$bin]" }
+            Invoke-Checked "restart $ServiceName on failure" {
+                Invoke-Native 'sc.exe' @('failure', $ServiceName, 'reset=', '86400', 'actions=', 'restart/5000/restart/5000/restart/30000')
+            }
+            Write-Host "==> start service $ServiceName"
+            Start-Service -Name $ServiceName
+            (Get-Service -Name $ServiceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        } catch {
+            if ($hadTask) {
+                Write-Host "==> the service did not start; going back to task $HostTaskName"
+                if (-not $hadService) {
+                    try { Remove-HostService } catch { Write-Warning "could not remove service ${ServiceName}: $_" }
+                }
+                schtasks /Run /TN $HostTaskName 2>&1 | Out-Null
+            }
+            throw
+        }
         Remove-HostTask
         Remove-Item (Join-Path $InstallDir 'planck-host.exe'), (Join-Path $InstallDir 'run-host.cmd') -Force -ErrorAction SilentlyContinue
-        Write-Host "==> install $ServiceDir"
-        New-Item -ItemType Directory -Force $ServiceDir | Out-Null
-        $svcExe = Join-Path $ServiceDir 'planck-host.exe'
-        Copy-Item $hostExe $svcExe -Force
-        Copy-Item LICENSE (Join-Path $ServiceDir 'LICENSE.txt') -Force
-        Invoke-Checked "move the host's config to $ServiceConfig" {
-            & $svcExe migrate-config -from (Join-Path $env:APPDATA 'planck') -to $ServiceConfig
-        }
-        $bin = "`"$svcExe`" service -config `"$ServiceConfig`""
-        if ($HostArgs) { $bin += " -- $HostArgs" }
-        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
-            Invoke-Checked "configure service $ServiceName" { sc.exe config $ServiceName binPath= $bin start= auto obj= LocalSystem }
-        } else {
-            Write-Host "==> service $ServiceName"
-            New-Service -Name $ServiceName -BinaryPathName $bin -DisplayName 'Planck Host' -StartupType Automatic `
-                -Description 'Streams this PC to Planck clients, including UAC prompts and the lock screen.' | Out-Null
-        }
-        Invoke-Checked "restart $ServiceName on failure" { sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/30000 }
     }
 
     if ($HostMode -eq 'task') {
@@ -277,10 +336,6 @@ try {
     if ($EnableSAS) {
         Write-Host '==> SoftwareSASGeneration = 1 (services may send Ctrl+Alt+Del)'
         Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name SoftwareSASGeneration -Type DWord -Value 1
-    }
-    if ($HostMode -eq 'service') {
-        Write-Host "==> start service $ServiceName"
-        Start-Service -Name $ServiceName
     }
     if ($HostMode -eq 'task') {
         Invoke-Checked "start task $HostTaskName" { schtasks /Run /TN $HostTaskName }
