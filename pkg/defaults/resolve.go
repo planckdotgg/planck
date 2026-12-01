@@ -744,17 +744,14 @@ func (r *resolver) depthAndChroma() {
 	}
 }
 
-// hdrWhyNot is why the stream cannot be HDR10, "" when it can.
+// hdrWhyNot is why the stream may never be HDR10, "" when it may. Whether
+// the host desktop is in HDR is not part of it: that changes mid-stream.
 func (r *resolver) hdrWhyNot() string {
 	switch {
 	case !r.client.Display.HDR:
 		return "the client display is not in HDR"
 	case !r.client.PresentHDR10:
 		return "the client cannot present HDR10"
-	case r.p.VirtualDisplay:
-		return "the virtual display is SDR"
-	case r.display == nil || !r.display.HDR:
-		return "the host desktop is not in HDR"
 	case r.p.Codec != CodecHEVC && r.p.Codec != CodecAV1:
 		return "HDR10 needs HEVC or AV1, not " + r.p.Codec.String()
 	}
@@ -770,7 +767,8 @@ func (r *resolver) hdrWhyNot() string {
 }
 
 // 7b. HDR10: a 10-bit BT.2020 PQ stream of an HDR desktop, where both ends
-// and the codec carry it. It raises an auto bit depth to 10.
+// and the codec carry it. Where they do, the stream follows the host
+// desktop in and out of HDR, so the bit depth is 10 from the start.
 func (r *resolver) hdr10() {
 	src := r.source(func(o UserOverrides) string { return string(o.HDR10) })
 	if r.o.HDR10 == ToggleOff {
@@ -782,7 +780,7 @@ func (r *resolver) hdr10() {
 		r.decide("hdr10", "off", SourceAuto, why)
 		return
 	}
-	r.p.HDR10 = true
+	r.p.HDR10Allowed = true
 	if r.p.BitDepth != 10 {
 		r.p.BitDepth = 10
 		for i := range r.p.Decisions {
@@ -791,7 +789,15 @@ func (r *resolver) hdr10() {
 			}
 		}
 	}
-	r.decide("hdr10", "on", SourceAuto, "HDR desktop and HDR client display")
+	switch {
+	case r.p.VirtualDisplay:
+		r.decide("hdr10", "off", SourceAuto, "the virtual display starts in SDR")
+	case r.display == nil || !r.display.HDR:
+		r.decide("hdr10", "off", SourceAuto, "the host desktop is not in HDR")
+	default:
+		r.p.HDR10 = true
+		r.decide("hdr10", "on", SourceAuto, "HDR desktop and HDR client display")
+	}
 }
 
 func (r *resolver) ceilingKbps() int {

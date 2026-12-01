@@ -110,6 +110,14 @@ func (d Device) CreateTexture2DInit(desc *Texture2DDesc, data []byte, rowPitch u
 	return Texture{t}, nil
 }
 
+// ImmediateContext returns the device's immediate context, with a
+// reference the caller releases.
+func (d Device) ImmediateContext() Context {
+	var c *Object
+	d.call1(40, uintptr(unsafe.Pointer(&c)))
+	return Context{c}
+}
+
 func (d Device) CreateQuery(kind uint32) (Query, error) {
 	desc := [2]uint32{kind, 0}
 	var q *Object

@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"syscall"
 	"unsafe"
+
+	"github.com/planckdotgg/planck/internal/win"
 )
 
 // Minimal Direct3D 11 compute bindings, called through syscall with no
@@ -252,7 +254,7 @@ func (d *d3d) close() {
 
 func (d *d3d) compile(src string, entries ...string) error {
 	for _, e := range entries {
-		code, err := compileHLSL(src, e)
+		code, err := win.CompileHLSL("pyrowave.hlsl", src, e)
 		if err != nil {
 			return err
 		}

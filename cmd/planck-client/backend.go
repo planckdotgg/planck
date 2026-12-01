@@ -21,6 +21,7 @@ import (
 	"github.com/planckdotgg/planck/internal/session"
 	usage "github.com/planckdotgg/planck/internal/telemetry"
 	"github.com/planckdotgg/planck/internal/ui"
+	"github.com/planckdotgg/planck/internal/winsvc"
 	"github.com/planckdotgg/planck/pkg/audio"
 	"github.com/planckdotgg/planck/pkg/config"
 	"github.com/planckdotgg/planck/pkg/defaults"
@@ -48,8 +49,11 @@ type backend struct {
 	openSink session.SinkOpener
 	// hostConfig is the configuration the Hosting toggle starts.
 	hostConfig func(s ui.Settings) session.HostConfig
-	encoders   []ui.EncoderInfo
-	logf       func(string, ...any)
+	// hostService reports the PlanckHost Windows service; nil reports
+	// none.
+	hostService func() (winsvc.State, error)
+	encoders    []ui.EncoderInfo
+	logf        func(string, ...any)
 	// routeConfig tunes the route monitor; the route override sets its
 	// PreferLAN.
 	routeConfig session.RouteConfig
@@ -146,15 +150,16 @@ type backend struct {
 }
 
 type backendConfig struct {
-	dir, name  string
-	finder     *finder
-	tailscale  session.PathInfoer
-	openSink   session.SinkOpener
-	hostConfig func(ui.Settings) session.HostConfig
-	encoders   []ui.EncoderInfo
-	logf       func(string, ...any)
-	route      session.RouteConfig
-	overrides  defaults.UserOverrides
+	dir, name   string
+	finder      *finder
+	tailscale   session.PathInfoer
+	openSink    session.SinkOpener
+	hostConfig  func(ui.Settings) session.HostConfig
+	hostService func() (winsvc.State, error)
+	encoders    []ui.EncoderInfo
+	logf        func(string, ...any)
+	route       session.RouteConfig
+	overrides   defaults.UserOverrides
 	// viewSize is the stream window's size in pixels.
 	viewSize func() (w, h int)
 	// display is the display the stream window is on; nil, or a zero
@@ -202,7 +207,7 @@ func newBackend(c backendConfig) (*backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &backend{dir: dir, name: cmp.Or(c.name, stored.DeviceName, config.Hostname()), finder: c.finder, ts: c.tailscale, openSink: c.openSink, hostConfig: c.hostConfig,
+	b := &backend{dir: dir, name: cmp.Or(c.name, stored.DeviceName, config.Hostname()), finder: c.finder, ts: c.tailscale, openSink: c.openSink, hostConfig: c.hostConfig, hostService: c.hostService,
 		encoders: c.encoders, logf: c.logf, routeConfig: c.route, overrides: c.overrides, viewSize: c.viewSize, display: c.display, onCursor: c.onCursor, onCursorShape: c.onCursorShape, onSystemKeys: c.onSystemKeys, onHostDisplays: c.onHostDisplays, settings: settingsFrom(stored), pinned: stored.PinnedHosts, aliases: stored.HostAliases,
 		storedAll: stored.Overrides, storedHosts: stored.HostOverrides, layout: layoutFrom(stored.Overlay), self: map[string]bool{},
 		measure: c.measure, displays: c.displays, audioOutputs: c.audioOutputs, audioInputs: c.audioInputs, runningApps: c.runningApps,
@@ -1017,6 +1022,13 @@ func (b *backend) SetHosting(ctx context.Context, on bool) error {
 	}
 	b.caches.paired.invalidate()
 	var err error
+	if on && b.hostService != nil {
+		if svc, qerr := b.hostService(); qerr == nil && svc.Running {
+			err = errHostService
+			state.Err = hostingError(err)
+			on = false
+		}
+	}
 	if on {
 		hc := b.hostConfig(s)
 		hc.OnSession = b.hostSessionEvent
@@ -1054,6 +1066,10 @@ func hostPorts(h *session.Host) ui.HostPorts {
 	}
 	return p
 }
+
+// errHostService: the PlanckHost Windows service already hosts this PC,
+// on the same ports and identity; a second host here would clash with it.
+var errHostService = errors.New("The Planck Host service already hosts this PC, including UAC prompts and the lock screen. Stop it in Services to host from this app instead.")
 
 // hostingError is what the hosting card says of a failure to host.
 func hostingError(err error) string {

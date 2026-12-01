@@ -13,6 +13,9 @@ const (
 	VendorAMD     Vendor = 0x1002
 	VendorIntel   Vendor = 0x8086
 	VendorApple   Vendor = 0x106b
+	// VendorMicrosoft marks Windows' own adapters: WARP, Basic Render
+	// Driver, Basic Display Adapter and Hyper-V video. None is a GPU.
+	VendorMicrosoft Vendor = 0x1414
 )
 
 func (v Vendor) String() string {
@@ -25,6 +28,8 @@ func (v Vendor) String() string {
 		return "Intel"
 	case VendorApple:
 		return "Apple"
+	case VendorMicrosoft:
+		return "Microsoft"
 	}
 	return fmt.Sprintf("vendor(0x%04x)", uint32(v))
 }

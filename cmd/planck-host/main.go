@@ -21,6 +21,7 @@ import (
 	"github.com/planckdotgg/planck/internal/session"
 	"github.com/planckdotgg/planck/internal/telemetry"
 	"github.com/planckdotgg/planck/internal/version"
+	"github.com/planckdotgg/planck/internal/winsvc"
 	"github.com/planckdotgg/planck/pkg/config"
 	"github.com/planckdotgg/planck/pkg/defaults"
 	"github.com/planckdotgg/planck/pkg/discovery"
@@ -29,7 +30,18 @@ import (
 )
 
 func main() {
-	o, err := parseOptions(os.Args[1:], os.Stderr)
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "run":
+			args = args[1:]
+		case "service":
+			os.Exit(serviceMain(args[1:], os.Stderr))
+		case "migrate-config":
+			os.Exit(migrateMain(args[1:], os.Stdout, os.Stderr))
+		}
+	}
+	o, err := parseOptions(args, os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return
 	}
@@ -41,7 +53,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "planck-host:", err)
 		os.Exit(2)
 	}
-	if err := run(o); err != nil {
+	if o.logFile != "" {
+		if err := redirectOutput(o.logFile); err != nil {
+			fmt.Fprintln(os.Stderr, "planck-host:", err)
+			os.Exit(1)
+		}
+	}
+	if err := run(context.Background(), o); err != nil {
 		fmt.Fprintln(os.Stderr, "planck-host:", err)
 		os.Exit(1)
 	}
@@ -56,6 +74,8 @@ type options struct {
 	setName *string
 	// noTelemetry turns anonymous usage telemetry off for this run.
 	noTelemetry bool
+	// logFile, when set, takes stdout, stderr and the log package.
+	logFile string
 }
 
 func parseConfig(args []string, out io.Writer) (session.HostConfig, time.Duration, error) {
@@ -104,6 +124,7 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	fs.BoolVar(&cfg.Synth, "synth", false, "stream a generated test pattern at -width x -height and -fps instead of a display")
 	fs.BoolVar(&cfg.InputTrace, "input-trace", false, "trace input and the cursor to the config directory's logs/input-trace-host-*.jsonl for every session (also "+inputtrace.Env+"=1); without it the host traces while a client asks")
 	fs.BoolVar(&o.noTelemetry, "no-telemetry", false, "send no anonymous usage telemetry this run (Settings › General, or \"telemetryEnabled\": false in client.json, turns it off for good)")
+	fs.StringVar(&o.logFile, "log-file", "", "append all output to this file, started over past 16 MB (the service's worker uses it)")
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -233,10 +254,22 @@ func hostPolicy(set map[string]bool, codec, chroma, bitDepth, res, vddMode, vddG
 	return o, nil
 }
 
-func run(o options) error {
+func run(ctx context.Context, o options) error {
 	cfg, statsEvery := o.cfg, o.statsEvery
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	winsvc.WaitStop(stop)
+	if cfg.ConfigDir == "" {
+		d, err := config.Dir()
+		if err != nil {
+			return err
+		}
+		cfg.ConfigDir = d
+	}
+	ready, err := clearReady(cfg.ConfigDir)
+	if err != nil {
+		return fmt.Errorf("remove stale %s: %w", readyFile, err)
+	}
 	cfg.Logf = log.Printf
 	tel, telOn := hostTelemetry(cfg.ConfigDir, o.noTelemetry)
 	defer tel.Close(2 * time.Second)
@@ -257,6 +290,10 @@ func run(o options) error {
 	if err := h.Start(ctx); err != nil {
 		return err
 	}
+	if err := ready.set(); err != nil {
+		return fmt.Errorf("write %s: %w", readyFile, err)
+	}
+	defer ready.clear()
 	tel.Launched()
 
 	source := "display"

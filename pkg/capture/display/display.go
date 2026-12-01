@@ -11,9 +11,6 @@ import (
 
 // Options configure Open.
 type Options struct {
-	// HDR captures 10-bit or FP16 surfaces when the display is in HDR
-	// (Windows).
-	HDR bool
 	// Width, Height and FPS set the stream size and rate where the backend
 	// scales (macOS); FPS is also the rate X11 capture polls at. Zero
 	// takes the display's own.

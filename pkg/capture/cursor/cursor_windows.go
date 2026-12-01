@@ -4,8 +4,11 @@ package cursor
 
 import (
 	"fmt"
+	"runtime"
 	"syscall"
 	"unsafe"
+
+	"github.com/planckdotgg/planck/internal/win"
 )
 
 var (
@@ -51,7 +54,16 @@ func showing(flags uint32, hCursor uintptr) bool {
 func read() (State, error) {
 	ci := cursorInfo{size: uint32(unsafe.Sizeof(cursorInfo{}))}
 	if r, _, err := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci))); r == 0 {
-		return State{}, fmt.Errorf("cursor: GetCursorInfo: %w", err)
+		// The thread's desktop no longer has input (UAC's secure desktop
+		// came or went): read again from the input desktop.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if win.SyncThreadDesktop() != nil {
+			return State{}, fmt.Errorf("cursor: GetCursorInfo: %w", err)
+		}
+		if r, _, err := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci))); r == 0 {
+			return State{}, fmt.Errorf("cursor: GetCursorInfo: %w", err)
+		}
 	}
 	var clip rect
 	if r, _, err := procGetClipCursor.Call(uintptr(unsafe.Pointer(&clip))); r == 0 {

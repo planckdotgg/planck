@@ -217,23 +217,22 @@ type OutduplFrameInfo struct {
 	PointerShapeBufferSize  uint32
 }
 
-// Duplicate opens Desktop Duplication on this output. formats non-empty uses
-// IDXGIOutput5::DuplicateOutput1 so HDR desktops can be captured as 10-bit or
-// FP16; otherwise IDXGIOutput1::DuplicateOutput (BGRA8 only).
+// Duplicate opens Desktop Duplication on this output. Where the output has
+// IDXGIOutput5 it uses DuplicateOutput1 with formats, so an HDR desktop
+// comes as FP16 or 10-bit; otherwise IDXGIOutput1::DuplicateOutput (BGRA8
+// only). DuplicateOutput1 needs a Per-Monitor-V2 DPI aware thread.
 func (o Output) Duplicate(device *Object, formats []uint32) (Duplication, error) {
 	var d *Object
 	if len(formats) > 0 {
-		o5, err := o.QueryInterface(&IID_IDXGIOutput5)
-		if err != nil {
-			return Duplication{}, err
+		if o5, err := o.QueryInterface(&IID_IDXGIOutput5); err == nil {
+			defer o5.Release()
+			err = hr(o5.call(26, uintptr(unsafe.Pointer(device)), 0, uintptr(len(formats)),
+				uintptr(unsafe.Pointer(&formats[0])), uintptr(unsafe.Pointer(&d))))
+			if err != nil {
+				return Duplication{}, err
+			}
+			return Duplication{d}, nil
 		}
-		defer o5.Release()
-		err = hr(o5.call(26, uintptr(unsafe.Pointer(device)), 0, uintptr(len(formats)),
-			uintptr(unsafe.Pointer(&formats[0])), uintptr(unsafe.Pointer(&d))))
-		if err != nil {
-			return Duplication{}, err
-		}
-		return Duplication{d}, nil
 	}
 	o1, err := o.QueryInterface(&IID_IDXGIOutput1)
 	if err != nil {

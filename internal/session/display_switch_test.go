@@ -190,7 +190,7 @@ func TestHDR10Negotiated(t *testing.T) {
 	caps.Display.HDR, caps.PresentHDR10 = true, true
 	c := connectDisplayClient(t, d, caps, sinks)
 	waitFor(t, "frames", func() bool { return sinks.sink.Units.Load() >= 3 })
-	if p, _ := d.pipes.last(); p.HDR10 {
+	if last, _, _ := sinks.state(); last.HDR10 || c.Stats().Profile.HDR10 {
 		t.Fatal("the SDR primary display streams HDR10")
 	}
 	if err := c.SwitchDisplay(display2); err != nil {

@@ -46,6 +46,10 @@ type Frame struct {
 	Format  Format
 	Width   int
 	Height  int
+	// HDR says the desktop was in HDR10 when this frame was captured, where
+	// the source can tell (DXGI): an RGBA16F frame is then scRGB, an RGB10A2
+	// one BT.2020 PQ.
+	HDR bool
 	// Presented is when the compositor showed this image, on the monotonic
 	// clock of the platform (QPC on Windows, mach_absolute_time on macOS).
 	Presented time.Duration

@@ -76,8 +76,8 @@ func TestResolveHDR10(t *testing.T) {
 		{"off", twoDisplays(), mac, UserOverrides{Display: pick.Display, HDR10: ToggleOff}, "override"},
 		{"SDR client display", twoDisplays(), sdrClient, pick, "the client display is not in HDR"},
 		{"client cannot present", twoDisplays(), noPresent, pick, "the client cannot present HDR10"},
-		{"SDR host desktop", twoDisplays(), mac, UserOverrides{Display: `\\.\DISPLAY1`}, "the host desktop is not in HDR"},
-		{"virtual display", bigboi(), mac, UserOverrides{}, "the virtual display is SDR"},
+		{"SDR host desktop", twoDisplays(), mac, UserOverrides{Display: `\\.\DISPLAY1`, Codec: "hevc"}, "the host desktop is not in HDR"},
+		{"virtual display", bigboi(), mac, UserOverrides{}, "the virtual display starts in SDR"},
 		{"H.264", twoDisplays(), mac, UserOverrides{Display: pick.Display, Codec: "h264"}, "HDR10 needs HEVC or AV1, not h264"},
 		{"8-bit asked", twoDisplays(), mac, UserOverrides{Display: pick.Display, BitDepth: "8"}, "bit depth 8 is set"},
 	}
