@@ -80,10 +80,13 @@ type hostCursorSys interface {
 
 // pointerLock decides when the stream holds the local pointer, and holds
 // it. The host's cursor state says when a game captured the mouse; the
-// user locks and releases it too. The lock engages only while the window
-// has the focus, the stream's menu is closed and the picture is known, and
-// a release by the user, or the focus leaving, waits for a click on the
-// picture or the shortcut to engage again.
+// user locks and releases it too. In full screen a hidden host cursor
+// holds it relative as well: a game that reads raw mouse input can hide
+// its cursor without confining it, and the local cursor, left free, stops
+// at the screen's edges and the game's camera with it. The lock engages
+// only while the window has the focus, the stream's menu is closed and the
+// picture is known, and a release by the user, or the focus leaving, waits
+// for a click on the picture or the shortcut to engage again.
 type pointerLock struct {
 	sys  pointerSys
 	send func(input.Event)
@@ -108,12 +111,16 @@ type pointerLock struct {
 	manual, paused bool
 	menuOpen       bool
 	active         bool
-	area           rect
-	// mode, heldArea and hidden are what the system was told; dx and dy
-	// the motion not sent yet, under a whole unit.
+	// full is whether the stream's window is in full screen.
+	full bool
+	area rect
+	// mode, heldArea and hidden are what the system was told, centred
+	// whether a relative hold put the cursor at the picture's centre; dx
+	// and dy the motion not sent yet, under a whole unit.
 	mode     pointerMode
 	heldArea rect
 	hidden   bool
+	centred  bool
 	dx, dy   float64
 	// warps counts the warps the system made, the last to warpX, warpY;
 	// relMoves the relative moves sent.
@@ -132,7 +139,14 @@ func newPointerLock(sys pointerSys, send func(input.Event)) *pointerLock {
 	return &pointerLock{sys: sys, send: send}
 }
 
-func (l *pointerLock) wanted() bool { return l.host.Captured || l.manual }
+func (l *pointerLock) wanted() bool { return l.host.Captured || l.manual || l.hiddenFull() }
+
+// hiddenFull is whether the host's cursor is hidden, not captured, while
+// the stream is in full screen: the lock holds the pointer relative where
+// the cursor is, without warping it, and lets go as the host's shows.
+func (l *pointerLock) hiddenFull() bool {
+	return l.full && l.hostKnown && !l.host.Visible && !l.host.Captured
+}
 
 // target is the mode the lock should be in now.
 func (l *pointerLock) target() pointerMode {
@@ -148,7 +162,9 @@ func (l *pointerLock) target() pointerMode {
 // setHost takes the host's cursor state. Safe from any goroutine.
 func (l *pointerLock) setHost(s wire.CursorState) {
 	l.mu.Lock()
-	if s.Captured && !l.host.Captured {
+	// A capture engages the lock only where it was not wanted already: a
+	// release of a hidden cursor's hold lasts through the game capturing.
+	if s.Captured && !l.wanted() {
 		l.paused = false
 	}
 	l.host, l.hostKnown, l.fresh = s, true, true
@@ -188,7 +204,7 @@ func (l *pointerLock) setShape(s wire.CursorShape) {
 // draw a cursor of its own over. A free pointer shows the host's cursor
 // as it shows, or none as it hides; a confined one the host's; a relative
 // one, which the lock hides, and one the user let go of while a game
-// holds the mouse, the window's own. It runs as the stream view builds,
+// holds the mouse or hides the host's cursor, the window's own. It runs as the stream view builds,
 // and asks for another frame when the UI set a cursor over its own.
 func (l *pointerLock) pictureCursor(over bool) pictureCursor {
 	l.mu.Lock()
@@ -223,7 +239,7 @@ func (l *pointerLock) pictureTarget(over bool) pictureCursor {
 	case l.mode == pointerRelative:
 		return cursorLocal
 	case l.mode == pointerConfined:
-	case l.host.Captured:
+	case l.host.Captured, l.paused && !l.host.Visible:
 		return cursorLocal
 	case !l.host.Visible:
 		return cursorHidden
@@ -270,6 +286,23 @@ func (l *pointerLock) setMenuOpen(open bool) {
 			l.why = "menu_closed"
 		}
 		l.apply()
+	}
+}
+
+// setFullScreen takes whether the stream's window is in full screen; the
+// next frame applies it.
+func (l *pointerLock) setFullScreen(on bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.full != on {
+		l.full = on
+		l.why = "full_screen"
+		if !on {
+			l.why = "windowed"
+		}
+		if !l.wanted() {
+			l.paused = false
+		}
 	}
 }
 
@@ -372,7 +405,8 @@ func (l *pointerLock) apply() {
 	reason := l.why
 	l.why = ""
 	want := l.target()
-	if want == l.mode && (want == pointerFree || l.area == l.heldArea) {
+	centre := want == pointerRelative && (l.host.Captured || l.manual)
+	if want == l.mode && (want == pointerFree || l.area == l.heldArea && (!centre || l.centred)) {
 		return
 	}
 	from, fresh := l.mode, l.fresh
@@ -390,7 +424,9 @@ func (l *pointerLock) apply() {
 		if from != pointerRelative {
 			l.fresh = false
 		}
-		at = spot{x: l.area.X + l.area.W/2, y: l.area.Y + l.area.H/2, set: true}
+		if centre {
+			at = spot{x: l.area.X + l.area.W/2, y: l.area.Y + l.area.H/2, set: true}
+		}
 	case back && (want == pointerConfined || !l.host.Captured):
 		at.x, at.y = l.hostPoint()
 		at.set = true
@@ -406,7 +442,7 @@ func (l *pointerLock) apply() {
 		traceSys(pointerSysRec{Call: "hold", Mode: want.String(), Area: &area, At: spotOf(at), Warped: &warped})
 	}
 	l.counted(l.lastWarped, at)
-	l.mode, l.heldArea = want, l.area
+	l.mode, l.heldArea, l.centred = want, l.area, at.set && want == pointerRelative
 	if hide := want == pointerRelative; hide != l.hidden {
 		call := "show"
 		if hide {
