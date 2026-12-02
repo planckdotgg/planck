@@ -232,3 +232,32 @@ func TestForwarderHidesDockInFullScreen(t *testing.T) {
 		t.Fatalf("resigned key: options %#x, want %#x", p.opts, appKitFullScreen)
 	}
 }
+
+// TestDockGuardKeepsAppKitFullScreenOptions: going into full screen while
+// guarded, the options AppKit sets are the ones given back, not the
+// guard's default for full screen.
+func TestDockGuardKeepsAppKitFullScreenOptions(t *testing.T) {
+	p := &fakePresentation{t: t}
+	g := newDockGuard(p)
+	g.sync(true, true)
+	appKit := presFullScreen | presHideDock | presAutoHideMenuBar | presAutoHideToolbar
+	p.opts = appKit
+	g.sync(true, true)
+	g.release()
+	if p.opts != appKit {
+		t.Fatalf("released: options %#x, want AppKit's %#x", p.opts, appKit)
+	}
+
+	p = &fakePresentation{t: t}
+	g = newDockGuard(p)
+	g.sync(true, true)
+	p.opts = presFullScreen | presAutoHideDock | presAutoHideMenuBar | presAutoHideToolbar
+	g.sync(true, true)
+	if want := presFullScreen | presHideDock | presAutoHideMenuBar | presAutoHideToolbar; p.opts != want {
+		t.Fatalf("held in full screen: options %#x, want %#x", p.opts, want)
+	}
+	g.sync(false, false)
+	if want := presFullScreen | presAutoHideDock | presAutoHideMenuBar | presAutoHideToolbar; p.opts != want {
+		t.Fatalf("resigned key: options %#x, want %#x", p.opts, want)
+	}
+}

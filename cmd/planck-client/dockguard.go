@@ -32,10 +32,12 @@ type dockGuard struct {
 	sys presentationSys
 	// touched is whether the guard ever changed the options; base holds the
 	// Dock and menu bar options it found, windowed and in full screen,
-	// before it did.
+	// before it did, or as AppKit set them going into full screen; wasFS
+	// is whether the options it last saw were full screen's.
 	touched bool
 	base    [2]uint
 	known   [2]bool
+	wasFS   bool
 }
 
 func newDockGuard(sys presentationSys) *dockGuard {
@@ -53,6 +55,13 @@ func (g *dockGuard) sync(key, held bool) {
 	}
 	cur := g.sys.options()
 	fs := cur&presFullScreen != 0
+	// Going into full screen AppKit sets the options the window asked for,
+	// which the guard has not changed yet; going out it puts back those it
+	// found going in, which may be the guard's own.
+	if g.touched && fs && !g.wasFS {
+		g.remember(cur)
+	}
+	g.wasFS = fs
 	var next uint
 	switch {
 	case key && (held || fs):

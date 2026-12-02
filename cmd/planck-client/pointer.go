@@ -114,11 +114,13 @@ type pointerLock struct {
 	// full is whether the stream's window is in full screen.
 	full bool
 	area rect
-	// mode, heldArea and hidden are what the system was told; dx and dy
-	// the motion not sent yet, under a whole unit.
+	// mode, heldArea and hidden are what the system was told, centred
+	// whether a relative hold put the cursor at the picture's centre; dx
+	// and dy the motion not sent yet, under a whole unit.
 	mode     pointerMode
 	heldArea rect
 	hidden   bool
+	centred  bool
 	dx, dy   float64
 	// warps counts the warps the system made, the last to warpX, warpY;
 	// relMoves the relative moves sent.
@@ -200,7 +202,7 @@ func (l *pointerLock) setShape(s wire.CursorShape) {
 // draw a cursor of its own over. A free pointer shows the host's cursor
 // as it shows, or none as it hides; a confined one the host's; a relative
 // one, which the lock hides, and one the user let go of while a game
-// holds the mouse, the window's own. It runs as the stream view builds,
+// holds the mouse or hides the host's cursor, the window's own. It runs as the stream view builds,
 // and asks for another frame when the UI set a cursor over its own.
 func (l *pointerLock) pictureCursor(over bool) pictureCursor {
 	l.mu.Lock()
@@ -235,7 +237,7 @@ func (l *pointerLock) pictureTarget(over bool) pictureCursor {
 	case l.mode == pointerRelative:
 		return cursorLocal
 	case l.mode == pointerConfined:
-	case l.host.Captured:
+	case l.host.Captured, l.paused && !l.host.Visible:
 		return cursorLocal
 	case !l.host.Visible:
 		return cursorHidden
@@ -401,7 +403,8 @@ func (l *pointerLock) apply() {
 	reason := l.why
 	l.why = ""
 	want := l.target()
-	if want == l.mode && (want == pointerFree || l.area == l.heldArea) {
+	centre := want == pointerRelative && (l.host.Captured || l.manual)
+	if want == l.mode && (want == pointerFree || l.area == l.heldArea && (!centre || l.centred)) {
 		return
 	}
 	from, fresh := l.mode, l.fresh
@@ -419,7 +422,7 @@ func (l *pointerLock) apply() {
 		if from != pointerRelative {
 			l.fresh = false
 		}
-		if l.host.Captured || l.manual {
+		if centre {
 			at = spot{x: l.area.X + l.area.W/2, y: l.area.Y + l.area.H/2, set: true}
 		}
 	case back && (want == pointerConfined || !l.host.Captured):
@@ -437,7 +440,7 @@ func (l *pointerLock) apply() {
 		traceSys(pointerSysRec{Call: "hold", Mode: want.String(), Area: &area, At: spotOf(at), Warped: &warped})
 	}
 	l.counted(l.lastWarped, at)
-	l.mode, l.heldArea = want, l.area
+	l.mode, l.heldArea, l.centred = want, l.area, at.set && want == pointerRelative
 	if hide := want == pointerRelative; hide != l.hidden {
 		call := "show"
 		if hide {

@@ -135,3 +135,47 @@ func TestForwarderFullScreenHiddenCursor(t *testing.T) {
 		t.Fatalf("windowed: mode %d, options %#x", sys.mode, p.opts)
 	}
 }
+
+// TestFullScreenHiddenHoldThenCapture: a game capturing the mouse while a
+// hidden cursor's hold has it in place parks it at the picture's centre;
+// letting the capture go leaves it held where it is.
+func TestFullScreenHiddenHoldThenCapture(t *testing.T) {
+	l, sys, _ := newTestLock(t)
+	l.setFullScreen(true)
+	l.setHost(wire.CursorState{})
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "hold 1", "hide")
+	l.setHost(wire.CursorState{Captured: true})
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "hold 1 at 400,202.5")
+	l.frame(true, testPicture)
+	wantCalls(t, sys)
+	l.setHost(wire.CursorState{})
+	l.frame(true, testPicture)
+	wantCalls(t, sys)
+}
+
+// TestFullScreenHiddenCursorReleaseShowsLocal: the user letting go of a
+// hidden cursor's hold, or the focus leaving, shows the local cursor over
+// the picture until the lock engages again.
+func TestFullScreenHiddenCursorReleaseShowsLocal(t *testing.T) {
+	l, sys, cur, _ := newCursorLock(t)
+	l.setShape(arrowShape)
+	l.setFullScreen(true)
+	l.setHost(wire.CursorState{})
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "hold 1", "hide")
+	wantPicture(t, l, cur, true, cursorLocal)
+	l.setLocked(false)
+	wantCalls(t, sys, "free", "show")
+	l.frame(true, testPicture)
+	wantPicture(t, l, cur, true, cursorLocal)
+	if !l.clickPicture() {
+		t.Fatal("a click did not lock again")
+	}
+	wantCalls(t, sys, "hold 1", "hide")
+	l.frame(false, testPicture)
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "free", "show")
+	wantPicture(t, l, cur, true, cursorLocal)
+}
