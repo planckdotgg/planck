@@ -1,0 +1,137 @@
+package main
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/planckdotgg/planck/pkg/input"
+	"github.com/planckdotgg/planck/pkg/wire"
+)
+
+// TestFullScreenHiddenCursorHoldsRelative: in full screen, a host cursor
+// hidden without a capture, as a game reading raw input leaves it, holds
+// the pointer relative where it is, with no warp, so that the mouse's
+// motion goes on however far it turns; the host's cursor showing frees it
+// at the host's place.
+func TestFullScreenHiddenCursorHoldsRelative(t *testing.T) {
+	l, sys, sent := newTestLock(t)
+	l.setFullScreen(true)
+	l.setHost(wire.CursorState{Visible: true, HasPos: true, X: 100, Y: 100})
+	l.frame(true, testPicture)
+	wantCalls(t, sys)
+
+	l.setHost(wire.CursorState{HasPos: true, X: 200, Y: 200})
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "hold 1", "hide")
+	if !l.locked() || l.held() != pointerRelative {
+		t.Fatalf("locked %v held %d", l.locked(), l.held())
+	}
+	for range 1000 {
+		l.motion(-25, 0)
+	}
+	var dx int
+	for _, e := range *sent {
+		if e.Type != input.TypeMouseMoveRel {
+			t.Fatalf("sent %+v while relative", e)
+		}
+		dx += int(e.MouseRel.DX)
+	}
+	if dx != -25000 {
+		t.Fatalf("sent %d across, want all -25000 of the turn", dx)
+	}
+
+	l.setHost(wire.CursorState{Visible: true, HasPos: true, X: 0, Y: 65535})
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "free at 40,405", "show")
+}
+
+// TestWindowedHiddenCursorStaysFree: in a window a hidden host cursor
+// alone leaves the pointer free, as a video or typing hides it; leaving
+// full screen lets a relative hold of a hidden cursor go.
+func TestWindowedHiddenCursorStaysFree(t *testing.T) {
+	l, sys, _ := newTestLock(t)
+	l.setHost(wire.CursorState{HasPos: true, X: 200, Y: 200})
+	l.frame(true, testPicture)
+	wantCalls(t, sys)
+	if l.locked() {
+		t.Fatal("a hidden cursor locked the pointer in a window")
+	}
+
+	l.setFullScreen(true)
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "hold 1", "hide")
+	l.setFullScreen(false)
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "free", "show")
+}
+
+// TestFullScreenCaptureStillCentres: a game's capture keeps its warp to
+// the picture's centre in full screen.
+func TestFullScreenCaptureStillCentres(t *testing.T) {
+	l, sys, _ := newTestLock(t)
+	l.setFullScreen(true)
+	l.setHost(wire.CursorState{Captured: true})
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "hold 1 at 400,202.5", "hide")
+}
+
+// TestFullScreenHiddenCursorRelease: the user's release frees a hidden
+// cursor's hold until a click on the picture, or until the host's cursor
+// shows and hides again.
+func TestFullScreenHiddenCursorRelease(t *testing.T) {
+	l, sys, _ := newTestLock(t)
+	l.setFullScreen(true)
+	l.setHost(wire.CursorState{})
+	l.frame(true, testPicture)
+	l.setLocked(false)
+	if got := sys.take(); !slices.Equal(got, []string{"hold 1", "hide", "free", "show"}) {
+		t.Fatalf("calls %q", got)
+	}
+	l.frame(true, testPicture)
+	wantCalls(t, sys)
+	if !l.clickPicture() {
+		t.Fatal("a click on the picture did not take the lock back")
+	}
+	wantCalls(t, sys, "hold 1", "hide")
+
+	l.setLocked(false)
+	sys.take()
+	l.setHost(wire.CursorState{Visible: true})
+	l.frame(true, testPicture)
+	l.setHost(wire.CursorState{})
+	l.frame(true, testPicture)
+	wantCalls(t, sys, "hold 1", "hide")
+}
+
+// TestForwarderFullScreenHiddenCursor: through the forwarder, a full
+// screen stream with the host's cursor hidden sends motion, not places,
+// and keeps the Dock hidden.
+func TestForwarderFullScreenHiddenCursor(t *testing.T) {
+	f, tt, got := barsForwarder(1920, 1080)
+	sys := &fakePointer{t: t}
+	f.lock = newPointerLock(sys, f.send)
+	full := true
+	f.fullscreen = func() bool { return full }
+	p := &fakePresentation{t: t, opts: appKitFullScreen}
+	f.dock = newDockGuard(p)
+	f.lock.setHost(wire.CursorState{HasPos: true, X: 30000, Y: 30000})
+	tt.Frame()
+	if sys.mode != pointerRelative || p.opts&presHideDock == 0 {
+		t.Fatalf("mode %d, options %#x", sys.mode, p.opts)
+	}
+	*got = nil
+	tt.Move(300, 100)
+	tt.Frame()
+	f.lock.motion(-40, 3)
+	tt.Frame()
+	want := []input.Event{{Type: input.TypeMouseMoveRel, MouseRel: input.MouseMoveRel{DX: -40, DY: 3}}}
+	if !slices.Equal(*got, want) {
+		t.Fatalf("sent %+v\nwant %+v", *got, want)
+	}
+	full = false
+	p.opts = 0
+	tt.Frame()
+	if sys.mode != pointerFree || p.opts != 0 {
+		t.Fatalf("windowed: mode %d, options %#x", sys.mode, p.opts)
+	}
+}

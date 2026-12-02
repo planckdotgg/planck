@@ -265,3 +265,30 @@ func TestMacUptimeIsEventClock(t *testing.T) {
 	}
 	t.Logf("systemUptime %.6f s, %.0f s since boot", b, sinceBoot)
 }
+
+// TestMacRelativeHoldInPlace: a relative hold with no place to go, as a
+// full-screen stream takes a hidden host cursor, only dissociates the
+// cursor, and a long turn one way sends every delta, with no warp to take
+// any of it off and none to bring the cursor to an edge.
+func TestMacRelativeHoldInPlace(t *testing.T) {
+	f := &fakeCG{at: cgPoint{5000, 1400}}
+	f.install(t)
+	var sent [][2]float64
+	p := fakeMacPointer(f, &sent)
+	if p.hold(pointerRelative, rect{W: 5120, H: 1440}, spot{}) {
+		t.Fatal("reported a warp it never made")
+	}
+	for i := range 400 {
+		p.relativeEvent(30, 0, f.at, true, f.uptime+float64(i)*0.001)
+	}
+	if want := []string{"dissociate"}; !slices.Equal(f.calls, want) {
+		t.Fatalf("calls %v, want %v", f.calls, want)
+	}
+	var dx float64
+	for _, d := range sent {
+		dx += d[0]
+	}
+	if len(sent) != 400 || dx != 12000 {
+		t.Fatalf("sent %d events, %g across; want 400 and 12000", len(sent), dx)
+	}
+}

@@ -34,6 +34,11 @@ type inputForwarder struct {
 	sys *systemKeys
 	// local are the chords never sent to the host.
 	local *localKeys
+	// dock keeps the Dock off the stream; nil leaves it be.
+	dock *dockGuard
+	// fullscreen reports whether the stream's window is in full screen;
+	// nil is never.
+	fullscreen func() bool
 
 	// keys are the keys down on the host; next is scratch for the next.
 	keys, next []mui.Key
@@ -154,6 +159,7 @@ func (f *inputForwarder) view(c *mui.Context) {
 	if f.lock != nil {
 		pic := pictureRect(b.W, b.H, fw, fh, dw, dh)
 		pic.X, pic.Y = pic.X+b.X, pic.Y+b.Y
+		f.lock.setFullScreen(f.fullscreen != nil && f.fullscreen())
 		f.lock.frame(active, pic)
 		relative = f.lock.held() == pointerRelative
 		x, y, over = f.warped(x, y, over, b.X, b.Y)
@@ -167,6 +173,7 @@ func (f *inputForwarder) view(c *mui.Context) {
 			el.Cursor(mui.CursorNone)
 		}
 	}
+	f.dock.sync(active, f.lock != nil && f.lock.held() != pointerFree)
 	in := relative
 	var at framePointer
 	if over && b.W > 0 && b.H > 0 && !relative {
@@ -394,6 +401,7 @@ func (f *inputForwarder) edgeAt(e buttonEdge, abs bool, at framePointer) {
 // warp so far, seen by a frame or not, is the old picture's.
 func (f *inputForwarder) streamEnded() {
 	f.live.Store(false)
+	f.dock.release()
 	f.edgeMu.Lock()
 	f.edges = f.edges[:0]
 	f.edgeMu.Unlock()

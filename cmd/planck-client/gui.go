@@ -87,7 +87,9 @@ func runGUI(o options) error {
 	local.update(b.Hotkeys(), b.NeverSend())
 	sys.local, b.onKeys = local, local.update
 	fwd := &inputForwarder{send: b.SendInput, video: video.videoSize, picture: video.picture, lock: ptr, sys: sys, local: local, notify: app.Notify,
-		meta: func() windowMeta { return traceWindow(video.win.Load()) }}
+		meta: func() windowMeta { return traceWindow(video.win.Load()) }, dock: newDockGuard(newPresentationSys()),
+		fullscreen: func() bool { w := video.win.Load(); return w != nil && !w.IsDestroyed() && w.IsFullScreen() }}
+	defer fwd.dock.release()
 	fwd.btnSys = newButtonSys(ptr.sys, fwd.sideButton)
 	// The UI asks for Ctrl+Alt+Del on the main thread, which fwd runs on.
 	b.heldMods = func() uint8 { return fwd.mods | sys.held.Modifiers() }
