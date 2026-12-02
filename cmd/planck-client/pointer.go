@@ -162,7 +162,9 @@ func (l *pointerLock) target() pointerMode {
 // setHost takes the host's cursor state. Safe from any goroutine.
 func (l *pointerLock) setHost(s wire.CursorState) {
 	l.mu.Lock()
-	if s.Captured && !l.host.Captured {
+	// A capture engages the lock only where it was not wanted already: a
+	// release of a hidden cursor's hold lasts through the game capturing.
+	if s.Captured && !l.wanted() {
 		l.paused = false
 	}
 	l.host, l.hostKnown, l.fresh = s, true, true

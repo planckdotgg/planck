@@ -155,6 +155,63 @@ func TestFullScreenHiddenHoldThenCapture(t *testing.T) {
 	wantCalls(t, sys)
 }
 
+// TestFullScreenHiddenReleaseSurvivesCapture: a release of a hidden
+// cursor's hold, by the shortcut or the focus leaving, keeps the local
+// cursor free and shown through the host capturing the mouse, until a
+// click on the picture or the shortcut takes the lock at the centre.
+func TestFullScreenHiddenReleaseSurvivesCapture(t *testing.T) {
+	releases := []struct {
+		name    string
+		release func(l *pointerLock)
+	}{
+		{"shortcut", func(l *pointerLock) { l.setLocked(false) }},
+		{"focus", func(l *pointerLock) {
+			l.frame(false, testPicture)
+			l.frame(true, testPicture)
+		}},
+	}
+	engages := []struct {
+		name   string
+		engage func(t *testing.T, l *pointerLock)
+	}{
+		{"click", func(t *testing.T, l *pointerLock) {
+			if !l.clickPicture() {
+				t.Fatal("a click on the picture did not take the lock back")
+			}
+		}},
+		{"shortcut", func(t *testing.T, l *pointerLock) { l.setLocked(true) }},
+	}
+	for _, r := range releases {
+		for _, e := range engages {
+			t.Run(r.name+"/"+e.name, func(t *testing.T) {
+				l, sys, cur, _ := newCursorLock(t)
+				l.setShape(arrowShape)
+				l.setFullScreen(true)
+				l.setHost(wire.CursorState{})
+				l.frame(true, testPicture)
+				wantCalls(t, sys, "hold 1", "hide")
+				r.release(l)
+				wantCalls(t, sys, "free", "show")
+
+				l.setHost(wire.CursorState{Captured: true})
+				l.frame(true, testPicture)
+				wantCalls(t, sys)
+				if l.held() != pointerFree || l.locked() {
+					t.Fatalf("held %d locked %v after the capture", l.held(), l.locked())
+				}
+				wantPicture(t, l, cur, true, cursorLocal)
+
+				e.engage(t, l)
+				l.frame(true, testPicture)
+				wantCalls(t, sys, "hold 1 at 400,202.5", "hide")
+				if l.held() != pointerRelative {
+					t.Fatalf("held %d after engaging", l.held())
+				}
+			})
+		}
+	}
+}
+
 // TestFullScreenHiddenCursorReleaseShowsLocal: the user letting go of a
 // hidden cursor's hold, or the focus leaving, shows the local cursor over
 // the picture until the lock engages again.
