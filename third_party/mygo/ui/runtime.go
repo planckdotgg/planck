@@ -432,6 +432,10 @@ type engine struct {
 	// a frame.
 	keysHeld []heldKey
 	keysRead bool
+	// codesHeld are the keys held by position (Context.CodesDown), and
+	// codesRead tells that the frame read them.
+	codesHeld []heldCode
+	codesRead bool
 	// withinRead tells that the frame read FocusWithin, which follows the
 	// parents its last layout committed: the focus moving as it builds, to
 	// an element it builds for the first time or after the read, draws
@@ -754,6 +758,7 @@ func (rt *engine) runFrame() {
 	rt.frame++
 	rt.input = false
 	rt.focusRead, rt.activeRead, rt.withinRead, rt.keysRead = false, false, false, false
+	rt.settleCodes()
 	rt.stats.begin(rt)
 	now := rt.frameTime()
 	rt.zoomChanged = false
