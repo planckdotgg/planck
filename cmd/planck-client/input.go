@@ -40,9 +40,11 @@ type inputForwarder struct {
 	// nil is never.
 	fullscreen func() bool
 
-	// keys are the keys down on the host; next is scratch for the next.
-	keys, next []mui.Key
-	mods       uint8
+	// keys are the keys down on the host, as HID usages, and mods its
+	// modifiers; kept are the keys held that stay on this device until
+	// they go up. held and next are scratch.
+	keys, kept, held, next []uint16
+	mods                   uint8
 	// over is whether the host has the pointer's position x, y.
 	over bool
 	x, y uint16
@@ -148,7 +150,7 @@ func (f *inputForwarder) view(c *mui.Context) {
 		f.btnStarted = true
 	}
 	active := c.WindowActive()
-	f.keysFrame(c.KeysDown(), c.Modifiers(), active)
+	f.keysFrame(c.CodesDown(), c.KeysDown(), active)
 	x, y, over := el.PointerPosition()
 	rawX, rawY, rawOver := x, y, over
 	hovered := el.Hovered()
@@ -396,9 +398,10 @@ func (f *inputForwarder) edgeAt(e buttonEdge, abs bool, at framePointer) {
 	}
 }
 
-// streamEnded forgets the buttons held, as the host lets go of them as the
-// stream ends, and the pointer's place: the next host has none, and every
-// warp so far, seen by a frame or not, is the old picture's.
+// streamEnded forgets the keys and buttons held, as the host lets go of
+// them as the stream ends, and the pointer's place: the next host has
+// none, and every warp so far, seen by a frame or not, is the old
+// picture's.
 func (f *inputForwarder) streamEnded() {
 	f.live.Store(false)
 	f.dock.release()
@@ -406,6 +409,7 @@ func (f *inputForwarder) streamEnded() {
 	f.edges = f.edges[:0]
 	f.edgeMu.Unlock()
 	f.buttons = 0
+	f.keys, f.kept, f.mods = f.keys[:0], f.kept[:0], 0
 	f.over, f.relative = false, false
 	f.lastMeta, f.metaEpoch, f.lastFrame = sessionMeta{}, 0, frameKey{}
 	f.warp = warpPin{}
@@ -528,94 +532,73 @@ func (f *inputForwarder) sendButton(b input.Button, pressed bool) {
 	}
 }
 
-// localKey reports whether k with m stays on this device: a hotkey or a
-// chord never sent.
-func (f *inputForwarder) localKey(k mui.Key, m mui.Modifiers) bool {
-	u, ok := hidUsage[k]
-	return ok && f.local.has(m, u)
+// keysFrame sends the keyboard's changes: codes are the keys held by
+// position and keys as the layout names them. While immersive mode's hook
+// has the keyboard, or the window does not, the keys sent so far go up,
+// and the hook sends every key until it lets go.
+func (f *inputForwarder) keysFrame(codes []mui.KeyCode, keys []mui.Key, active bool) {
+	if f.sys != nil && f.sys.frame(active) || !active {
+		codes, keys = nil, nil
+	}
+	f.held = f.held[:0]
+	for _, c := range codes {
+		f.held = append(f.held, uint16(c))
+	}
+	f.keyboard(f.held, keys)
 }
 
-// keysFrame sends the keyboard's changes, unless immersive mode's hook has
-// the keyboard: then the keys sent so far go up, and the hook sends every
-// key until it lets go.
-func (f *inputForwarder) keysFrame(held []mui.Key, m mui.Modifiers, active bool) {
-	if f.sys != nil && f.sys.frame(active) {
-		held, m = nil, 0
+// keyboard sends the keys held, as HID usages, that changed since the last
+// frame: modifiers first going down, as they were pressed, and last coming
+// up. A key pressed with a local chord's modifiers stays on this device
+// when the chord names its position, or the key the layout types there
+// (keys), as the window's shortcuts take it.
+func (f *inputForwarder) keyboard(held []uint16, keys []mui.Key) {
+	var mods uint8
+	for _, u := range held {
+		mods |= modifierBit(u)
 	}
-	f.keyboard(held, m)
-}
-
-// keyboard sends the modifiers and keys that changed since the last
-// frame, modifiers first going down and last coming up.
-func (f *inputForwarder) keyboard(held []mui.Key, m mui.Modifiers) {
-	mods := hidModifiers(m)
-	for _, mk := range modifierKeys {
-		if mods&mk.bit != 0 && f.mods&mk.bit == 0 {
-			f.key(mk.usage, true, f.mods|mk.bit)
-			f.mods |= mk.bit
+	for _, u := range held {
+		if bit := modifierBit(u); bit != 0 && f.mods&bit == 0 {
+			f.mods |= bit
+			f.key(u, true, f.mods)
 		}
 	}
-	for _, k := range f.keys {
-		if !slices.Contains(held, k) {
-			f.sendKey(k, false)
+	chord := chordModifiers(mods)
+	layoutLocal := slices.ContainsFunc(keys, func(k mui.Key) bool {
+		u, ok := hidUsage[k]
+		return ok && f.local.has(chord, u)
+	})
+	local := func(u uint16) bool { return layoutLocal || f.local.has(chord, u) }
+	for _, u := range f.keys {
+		if !slices.Contains(held, u) {
+			f.key(u, false, f.mods)
 		}
 	}
-	for _, k := range held {
-		if !slices.Contains(f.keys, k) && !f.localKey(k, m) {
-			f.sendKey(k, true)
-		}
-	}
+	f.kept = slices.DeleteFunc(f.kept, func(u uint16) bool { return !slices.Contains(held, u) })
 	f.next = f.next[:0]
-	for _, k := range held {
-		if slices.Contains(f.keys, k) || !f.localKey(k, m) {
-			f.next = append(f.next, k)
+	for _, u := range held {
+		switch {
+		case modifierBit(u) != 0 || slices.Contains(f.kept, u):
+		case slices.Contains(f.keys, u):
+			f.next = append(f.next, u)
+		case local(u):
+			f.kept = append(f.kept, u)
+		default:
+			f.key(u, true, f.mods)
+			f.next = append(f.next, u)
 		}
 	}
 	f.keys, f.next = f.next, f.keys
-	for _, mk := range modifierKeys {
-		if mods&mk.bit == 0 && f.mods&mk.bit != 0 {
-			f.mods &^= mk.bit
-			f.key(mk.usage, false, f.mods)
+	for u := input.KeyLeftControl; u <= input.KeyRightGUI; u++ {
+		if bit := modifierBit(u); mods&bit == 0 && f.mods&bit != 0 {
+			f.mods &^= bit
+			f.key(u, false, f.mods)
 		}
-	}
-}
-
-func (f *inputForwarder) sendKey(k mui.Key, pressed bool) {
-	if u, ok := hidUsage[k]; ok {
-		f.key(u, pressed, f.mods)
 	}
 }
 
 func (f *inputForwarder) key(usage uint16, pressed bool, mods uint8) {
 	f.send(input.Event{Type: input.TypeKey, Key: input.KeyEvent{Usage: usage, Pressed: pressed, Modifiers: mods}})
-}
-
-// MyGo reports modifiers without their side, so they go as the left keys.
-var modifierKeys = []struct {
-	bit   uint8
-	usage uint16
-}{
-	{input.ModLeftControl, input.KeyLeftControl},
-	{input.ModLeftShift, input.KeyLeftShift},
-	{input.ModLeftAlt, input.KeyLeftAlt},
-	{input.ModLeftGUI, input.KeyLeftGUI},
-}
-
-func hidModifiers(m mui.Modifiers) uint8 {
-	var b uint8
-	if m&mui.Ctrl != 0 {
-		b |= input.ModLeftControl
-	}
-	if m&mui.Shift != 0 {
-		b |= input.ModLeftShift
-	}
-	if m&mui.Alt != 0 {
-		b |= input.ModLeftAlt
-	}
-	if m&mui.Super != 0 {
-		b |= input.ModLeftGUI
-	}
-	return b
 }
 
 var hidUsage = ui.HIDUsage

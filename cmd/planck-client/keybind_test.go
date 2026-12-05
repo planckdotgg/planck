@@ -53,8 +53,8 @@ func TestForwarderKeepsLocalChords(t *testing.T) {
 		local: rebound(t, map[ui.HotkeyAction]string{ui.HotkeyMetrics: "Ctrl+Alt+J"}, "Alt+Shift+Q")}
 	press := func(k mui.Key, m mui.Modifiers) []uint16 {
 		sent = nil
-		f.keyboard([]mui.Key{k}, m)
-		f.keyboard(nil, 0)
+		f.keyboard(pressed(m, k))
+		f.keyboard(pressed(0))
 		return sentKeys(sent)
 	}
 	if got := press(mui.KeyJ, mui.Ctrl|mui.Alt); len(got) != 0 {
@@ -393,10 +393,10 @@ func TestCtrlAltDelIgnoresSwap(t *testing.T) {
 func TestForwarderReleasesKeyBeforeNeverSendChord(t *testing.T) {
 	var sent []input.Event
 	f := &inputForwarder{send: func(ev input.Event) { sent = append(sent, ev) }, local: rebound(t, nil, "Alt+Q")}
-	f.keyboard([]mui.Key{mui.KeyQ}, 0)
-	f.keyboard([]mui.Key{mui.KeyQ}, mui.Alt)
-	f.keyboard(nil, mui.Alt)
-	f.keyboard(nil, 0)
+	f.keyboard(pressed(0, mui.KeyQ))
+	f.keyboard(pressed(mui.Alt, mui.KeyQ))
+	f.keyboard(pressed(mui.Alt))
+	f.keyboard(pressed(0))
 	var downs, ups int
 	for _, ev := range sent {
 		if ev.Type == input.TypeKey && ev.Key.Usage == input.KeyQ {
@@ -410,8 +410,8 @@ func TestForwarderReleasesKeyBeforeNeverSendChord(t *testing.T) {
 	if downs != 1 || ups != 1 {
 		t.Errorf("Q went down %d times and up %d times on the host, want once each", downs, ups)
 	}
-	f.keyboard([]mui.Key{mui.KeyQ}, mui.Alt)
-	f.keyboard(nil, 0)
+	f.keyboard(pressed(mui.Alt, mui.KeyQ))
+	f.keyboard(pressed(0))
 	for _, ev := range sent[len(sent)-2:] {
 		if ev.Key.Usage == input.KeyQ {
 			t.Errorf("the never-sent Alt+Q reached the host: %+v", ev.Key)

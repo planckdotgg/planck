@@ -205,12 +205,12 @@ func TestSystemKeysReleaseOnSuspend(t *testing.T) {
 func TestSystemKeysNoDoubleSend(t *testing.T) {
 	r := newSysRig()
 	f := &inputForwarder{send: func(ev input.Event) { r.sent = append(r.sent, ev) }, sys: r.sys}
-	f.keysFrame([]mui.Key{mui.KeyW}, mui.Shift, true)
+	f.keysFrame(codes(mui.Shift, mui.KeyW), []mui.Key{mui.KeyW}, true)
 	if got := r.take(); len(got) != 2 {
 		t.Fatalf("before immersive mode the view sent %+v, want Shift and W", got)
 	}
 	r.sys.setEnabled(true)
-	f.keysFrame([]mui.Key{mui.KeyW}, mui.Shift, true)
+	f.keysFrame(codes(mui.Shift, mui.KeyW), []mui.Key{mui.KeyW}, true)
 	want := []input.Event{
 		{Type: input.TypeKey, Key: input.KeyEvent{Usage: input.KeyW, Modifiers: input.ModLeftShift}},
 		{Type: input.TypeKey, Key: input.KeyEvent{Usage: input.KeyLeftShift}},
@@ -219,16 +219,16 @@ func TestSystemKeysNoDoubleSend(t *testing.T) {
 		t.Fatalf("hand-over sent %+v, want %+v", got, want)
 	}
 	r.tap.press(input.KeyA, true, 0)
-	f.keysFrame([]mui.Key{mui.KeyA}, 0, true)
+	f.keysFrame(codes(0, mui.KeyA), []mui.Key{mui.KeyA}, true)
 	r.tap.press(input.KeyA, true, 0)
 	r.tap.press(input.KeyA, false, 0)
-	f.keysFrame(nil, 0, true)
+	f.keysFrame(codes(0), nil, true)
 	want = []input.Event{sysKey(input.KeyA, true, 0), sysKey(input.KeyA, false, 0)}
 	if got := r.take(); !slices.Equal(got, want) {
 		t.Fatalf("A while captured sent %+v, want %+v once each", got, want)
 	}
 	r.sys.setEnabled(false)
-	f.keysFrame([]mui.Key{mui.KeyB}, 0, true)
+	f.keysFrame(codes(0, mui.KeyB), []mui.Key{mui.KeyB}, true)
 	want = []input.Event{{Type: input.TypeKey, Key: input.KeyEvent{Usage: input.KeyB, Pressed: true}}}
 	if got := r.take(); !slices.Equal(got, want) {
 		t.Fatalf("after immersive mode the view sent %+v, want %+v", got, want)
@@ -247,7 +247,7 @@ func TestSystemKeysHookDenied(t *testing.T) {
 	f := &inputForwarder{send: func(ev input.Event) { r.sent = append(r.sent, ev) }, sys: r.sys}
 	r.sys.setEnabled(true)
 	for range 3 {
-		f.keysFrame([]mui.Key{mui.KeyA}, 0, true)
+		f.keysFrame(codes(0, mui.KeyA), []mui.Key{mui.KeyA}, true)
 	}
 	if r.tap.starts != 1 {
 		t.Fatalf("%d starts over three frames, want 1", r.tap.starts)
@@ -258,8 +258,8 @@ func TestSystemKeysHookDenied(t *testing.T) {
 	if got := r.take(); len(got) != 1 || got[0].Key.Usage != input.KeyA || got[0].Key.SystemKeyCapture {
 		t.Fatalf("the view sent %+v, want A as usual", got)
 	}
-	f.keysFrame(nil, 0, false)
-	f.keysFrame(nil, 0, true)
+	f.keysFrame(codes(0), nil, false)
+	f.keysFrame(codes(0), nil, true)
 	if r.tap.starts != 2 {
 		t.Fatalf("the focus coming back tried %d times in all, want 2", r.tap.starts)
 	}

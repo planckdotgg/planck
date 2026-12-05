@@ -140,9 +140,9 @@ func TestWheelOnPicture(t *testing.T) {
 func TestLockKeyStaysWithClient(t *testing.T) {
 	var got []input.Event
 	f := &inputForwarder{send: func(ev input.Event) { got = append(got, ev) }}
-	f.keyboard([]mui.Key{mui.KeyG}, mui.Ctrl|mui.Alt)
-	f.keyboard(nil, mui.Ctrl|mui.Alt)
-	f.keyboard(nil, 0)
+	f.keyboard(pressed(mui.Ctrl|mui.Alt, mui.KeyG))
+	f.keyboard(pressed(mui.Ctrl | mui.Alt))
+	f.keyboard(pressed(0))
 	for _, ev := range got {
 		if ev.Key.Usage == input.KeyG {
 			t.Fatalf("Ctrl+Alt+G forwarded: %+v", ev)
