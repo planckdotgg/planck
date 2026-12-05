@@ -141,15 +141,22 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 		rt.zoom(float32(ev.Scale), float32(ev.Rotation), Modifiers(ev.Mods))
 	case platform.KeyPressed:
 		rt.modsChanged(Modifiers(ev.Mods))
+		rt.codeDown(KeyCode(ev.Code), Modifiers(ev.Mods))
 		rt.holdKey(Modifiers(ev.Mods), Key(ev.Key), Key(ev.PhysicalKey))
 		taken = rt.keyDownPhysical(Modifiers(ev.Mods), Key(ev.Key), Key(ev.PhysicalKey), KeyCode(ev.Code), ev.Repeat)
 	case platform.ModifiersChanged:
 		rt.modsChanged(Modifiers(ev.Mods))
 	case platform.RawKeyPressed, platform.RawKeyReleased:
 		rt.modsChanged(Modifiers(ev.Mods))
+		if ev.Kind == platform.RawKeyPressed {
+			rt.codeDown(KeyCode(ev.Code), Modifiers(ev.Mods))
+		} else {
+			rt.codeUp(KeyCode(ev.Code), Modifiers(ev.Mods))
+		}
 		taken = rt.rawKey(ev)
 	case platform.KeyReleased:
 		rt.modsChanged(Modifiers(ev.Mods))
+		rt.codeUp(KeyCode(ev.Code), Modifiers(ev.Mods))
 		key, physical := Key(ev.Key), Key(ev.PhysicalKey)
 		if key == KeyUnknown && rt.byPosition[physical] {
 			key = physical
@@ -177,6 +184,7 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 		rt.modsChanged(0)
 		clear(rt.byPosition)
 		rt.releaseKeys()
+		rt.releaseCodes()
 		if p := rt.pressed; p != nil {
 			x, y := p.local(rt.pointerX, rt.pointerY)
 			rt.endPress(p.input, x, y)

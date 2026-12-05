@@ -99,6 +99,9 @@ func TestInputTraceFollowsClient(t *testing.T) {
 	}
 	waitFor(t, "the host to trace from the connect", tr.On)
 	path = tr.Path()
+	// The ask can beat the stream to h.cur; host_meta then comes as the
+	// stream's video opens, so let it open before the quiet client takes over.
+	waitFor(t, "video for the tracing client", func() bool { return tracing.sink.Units.Load() >= 1 })
 
 	quiet := newClient(t, r.client.dir, "")
 	if err := connect(t, quiet, addr); err != nil {

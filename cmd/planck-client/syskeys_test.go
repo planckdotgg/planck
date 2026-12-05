@@ -205,12 +205,12 @@ func TestSystemKeysReleaseOnSuspend(t *testing.T) {
 func TestSystemKeysNoDoubleSend(t *testing.T) {
 	r := newSysRig()
 	f := &inputForwarder{send: func(ev input.Event) { r.sent = append(r.sent, ev) }, sys: r.sys}
-	f.keysFrame([]mui.Key{mui.KeyW}, mui.Shift, true)
+	f.keysFrame(codes(mui.Shift, mui.KeyW), []mui.Key{mui.KeyW}, true)
 	if got := r.take(); len(got) != 2 {
 		t.Fatalf("before immersive mode the view sent %+v, want Shift and W", got)
 	}
 	r.sys.setEnabled(true)
-	f.keysFrame([]mui.Key{mui.KeyW}, mui.Shift, true)
+	f.keysFrame(codes(mui.Shift, mui.KeyW), []mui.Key{mui.KeyW}, true)
 	want := []input.Event{
 		{Type: input.TypeKey, Key: input.KeyEvent{Usage: input.KeyW, Modifiers: input.ModLeftShift}},
 		{Type: input.TypeKey, Key: input.KeyEvent{Usage: input.KeyLeftShift}},
@@ -219,16 +219,16 @@ func TestSystemKeysNoDoubleSend(t *testing.T) {
 		t.Fatalf("hand-over sent %+v, want %+v", got, want)
 	}
 	r.tap.press(input.KeyA, true, 0)
-	f.keysFrame([]mui.Key{mui.KeyA}, 0, true)
+	f.keysFrame(codes(0, mui.KeyA), []mui.Key{mui.KeyA}, true)
 	r.tap.press(input.KeyA, true, 0)
 	r.tap.press(input.KeyA, false, 0)
-	f.keysFrame(nil, 0, true)
+	f.keysFrame(codes(0), nil, true)
 	want = []input.Event{sysKey(input.KeyA, true, 0), sysKey(input.KeyA, false, 0)}
 	if got := r.take(); !slices.Equal(got, want) {
 		t.Fatalf("A while captured sent %+v, want %+v once each", got, want)
 	}
 	r.sys.setEnabled(false)
-	f.keysFrame([]mui.Key{mui.KeyB}, 0, true)
+	f.keysFrame(codes(0, mui.KeyB), []mui.Key{mui.KeyB}, true)
 	want = []input.Event{{Type: input.TypeKey, Key: input.KeyEvent{Usage: input.KeyB, Pressed: true}}}
 	if got := r.take(); !slices.Equal(got, want) {
 		t.Fatalf("after immersive mode the view sent %+v, want %+v", got, want)
@@ -247,7 +247,7 @@ func TestSystemKeysHookDenied(t *testing.T) {
 	f := &inputForwarder{send: func(ev input.Event) { r.sent = append(r.sent, ev) }, sys: r.sys}
 	r.sys.setEnabled(true)
 	for range 3 {
-		f.keysFrame([]mui.Key{mui.KeyA}, 0, true)
+		f.keysFrame(codes(0, mui.KeyA), []mui.Key{mui.KeyA}, true)
 	}
 	if r.tap.starts != 1 {
 		t.Fatalf("%d starts over three frames, want 1", r.tap.starts)
@@ -258,8 +258,8 @@ func TestSystemKeysHookDenied(t *testing.T) {
 	if got := r.take(); len(got) != 1 || got[0].Key.Usage != input.KeyA || got[0].Key.SystemKeyCapture {
 		t.Fatalf("the view sent %+v, want A as usual", got)
 	}
-	f.keysFrame(nil, 0, false)
-	f.keysFrame(nil, 0, true)
+	f.keysFrame(codes(0), nil, false)
+	f.keysFrame(codes(0), nil, true)
 	if r.tap.starts != 2 {
 		t.Fatalf("the focus coming back tried %d times in all, want 2", r.tap.starts)
 	}
@@ -271,5 +271,52 @@ func TestSystemKeysHookDenied(t *testing.T) {
 	r.sys.setEnabled(true)
 	if p := r.sys.SystemKeysProblem(); p == "" {
 		t.Fatal("no problem for a hook that failed")
+	}
+}
+
+// TestSystemKeysBothSides: immersive mode sends each side of a modifier
+// apart while both are held, in either order, keypad keys as themselves,
+// and lets go of both sides as the capture stops.
+func TestSystemKeysBothSides(t *testing.T) {
+	r := newSysRig()
+	r.sys.setEnabled(true)
+	r.sys.frame(true)
+	for _, c := range []struct {
+		left, right uint16
+		lBit, rBit  uint8
+		chord       mui.Modifiers
+	}{
+		{input.KeyLeftShift, input.KeyRightShift, input.ModLeftShift, input.ModRightShift, mui.Shift},
+		{input.KeyLeftControl, input.KeyRightControl, input.ModLeftControl, input.ModRightControl, mui.Ctrl},
+		{input.KeyLeftAlt, input.KeyRightAlt, input.ModLeftAlt, input.ModRightAlt, mui.Alt},
+		{input.KeyLeftGUI, input.KeyRightGUI, input.ModLeftGUI, input.ModRightGUI, 0},
+	} {
+		r.tap.press(c.left, true, 0)
+		r.tap.press(c.right, true, c.chord)
+		r.tap.press(c.left, false, c.chord)
+		r.tap.press(c.right, false, c.chord)
+		r.tap.press(c.right, true, 0)
+		r.tap.press(c.left, true, c.chord)
+		r.tap.press(c.right, false, c.chord)
+		r.tap.press(c.left, false, c.chord)
+		want := []input.Event{
+			sysKey(c.left, true, c.lBit), sysKey(c.right, true, c.lBit|c.rBit), sysKey(c.left, false, c.rBit), sysKey(c.right, false, 0),
+			sysKey(c.right, true, c.rBit), sysKey(c.left, true, c.lBit|c.rBit), sysKey(c.right, false, c.lBit), sysKey(c.left, false, 0),
+		}
+		if got := r.take(); !slices.Equal(got, want) {
+			t.Errorf("%#x and %#x:\n got %+v\nwant %+v", c.left, c.right, got, want)
+		}
+	}
+	r.tap.press(input.KeyRightShift, true, 0)
+	r.tap.press(input.KeyKPEnter, true, mui.Shift)
+	r.tap.press(input.KeyEnter, true, mui.Shift)
+	r.take()
+	r.sys.setEnabled(false)
+	want := []input.Event{
+		sysKey(input.KeyEnter, false, input.ModRightShift), sysKey(input.KeyKPEnter, false, input.ModRightShift),
+		sysKey(input.KeyRightShift, false, 0),
+	}
+	if got := r.take(); !slices.Equal(got, want) {
+		t.Fatalf("capture stopped:\n got %+v\nwant %+v", got, want)
 	}
 }

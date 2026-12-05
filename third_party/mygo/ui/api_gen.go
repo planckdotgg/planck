@@ -332,6 +332,23 @@ func (_handle *Context) CloseToast(id string) {
 	_ctx.CloseToast(id)
 }
 
+// CodesDown returns the keys held down in the window by their position on
+// the keyboard, in the order they were pressed; nil while none is. Unlike
+// KeysDown it tells the sides of the modifiers apart and counts every key
+// the system reports a position for, those Key has no name for too, as the
+// keypad's, Caps Lock and F13, whichever element has the focus. A key
+// pressed and let go of between two frames counts as held in the next frame
+// that reads them, so that a tap shorter than a frame is seen. A frame that
+// reads them is drawn again as they change; the window lets go of every key
+// as it loses the keyboard.
+func (_handle *Context) CodesDown() []KeyCode {
+	_ctx := _handle.build()
+	if _ctx == nil {
+		return nil
+	}
+	return _ctx.CodesDown()
+}
+
 // Direction returns the direction of the elements built now: that of the
 // element they go in. Widgets of an app's own read it to draw what points
 // along the line, as an arrow forward:
@@ -1745,7 +1762,9 @@ func Local[T any](e Element, key any, init func() T) *T {
 // Right opens a submenu and Left closes it, the other way round right to
 // left (Direction); Enter and Space choose an item, Escape closes the
 // submenu on top, and Tab and a press outside the menu close it. The
-// pointer highlights the item it moves onto, opening its submenu.
+// pointer highlights the item it moves onto, opening its submenu, but for
+// those it crosses heading for a submenu that shows, which stays open
+// until the pointer rests on one of them (menuAimGrace).
 // Assistive technology sees a menu button, expanded while its menu shows,
 // and a menu of items, check box items and radio items. PopoverMenuButton
 // draws its menu with these parts, in the theme's look.

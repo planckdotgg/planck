@@ -39,10 +39,10 @@ func TestInputForwarder(t *testing.T) {
 		t.Fatalf("right click: %+v", ev)
 	}
 
-	f.keyboard(nil, mui.Shift)
-	f.keyboard([]mui.Key{mui.KeyA}, mui.Shift)
-	f.keyboard(nil, mui.Shift)
-	f.keyboard(nil, 0)
+	f.keyboard(pressed(mui.Shift))
+	f.keyboard(pressed(mui.Shift, mui.KeyA))
+	f.keyboard(pressed(mui.Shift))
+	f.keyboard(pressed(0))
 	want = []input.Event{
 		{Type: input.TypeKey, Key: input.KeyEvent{Usage: input.KeyLeftShift, Pressed: true, Modifiers: input.ModLeftShift}},
 		{Type: input.TypeKey, Key: input.KeyEvent{Usage: input.KeyA, Pressed: true, Modifiers: input.ModLeftShift}},
@@ -54,24 +54,24 @@ func TestInputForwarder(t *testing.T) {
 	}
 
 	for _, k := range []mui.Key{mui.KeyO, mui.KeyP, mui.KeyH, mui.KeyM, mui.KeyU, mui.KeyF, mui.KeyI} {
-		f.keyboard([]mui.Key{k}, mui.Ctrl|mui.Alt)
-		f.keyboard(nil, mui.Ctrl|mui.Alt)
-		f.keyboard(nil, 0)
+		f.keyboard(pressed(mui.Ctrl|mui.Alt, k))
+		f.keyboard(pressed(mui.Ctrl | mui.Alt))
+		f.keyboard(pressed(0))
 		for _, ev := range take() {
 			if ev.Key.Usage == hidUsage[k] {
 				t.Fatalf("overlay key Ctrl+Alt+%v forwarded: %+v", k, ev)
 			}
 		}
 	}
-	f.keyboard([]mui.Key{mui.KeyD}, mui.Ctrl|mui.Alt|mui.Shift)
-	f.keyboard(nil, 0)
+	f.keyboard(pressed(mui.Ctrl|mui.Alt|mui.Shift, mui.KeyD))
+	f.keyboard(pressed(0))
 	for _, ev := range take() {
 		if ev.Key.Usage == input.KeyD {
 			t.Fatalf("Ctrl+Alt+Shift+D forwarded: %+v", ev)
 		}
 	}
-	f.keyboard([]mui.Key{mui.KeyD}, mui.Ctrl|mui.Alt)
-	f.keyboard(nil, 0)
+	f.keyboard(pressed(mui.Ctrl|mui.Alt, mui.KeyD))
+	f.keyboard(pressed(0))
 	if ev := take(); !slices.ContainsFunc(ev, func(e input.Event) bool { return e.Key.Usage == input.KeyD && e.Key.Pressed }) {
 		t.Fatalf("Ctrl+Alt+D, not an overlay key, was not forwarded: %v", keys(ev))
 	}
@@ -83,6 +83,34 @@ func TestHIDUsageTable(t *testing.T) {
 			t.Errorf("key %v: usage %#x, want %#x", k, got, want)
 		}
 	}
+}
+
+// pressed is ks held with the left keys of m, as the forwarder's keyboard
+// takes them: by position, as HID usages, and as the layout names them.
+func pressed(m mui.Modifiers, ks ...mui.Key) ([]uint16, []mui.Key) {
+	var held []uint16
+	for _, p := range []struct {
+		mod   mui.Modifiers
+		usage uint16
+	}{{mui.Ctrl, input.KeyLeftControl}, {mui.Shift, input.KeyLeftShift}, {mui.Alt, input.KeyLeftAlt}, {mui.Super, input.KeyLeftGUI}} {
+		if m&p.mod != 0 {
+			held = append(held, p.usage)
+		}
+	}
+	for _, k := range ks {
+		held = append(held, hidUsage[k])
+	}
+	return held, ks
+}
+
+// codes is pressed's keys as MyGo's CodesDown reports them.
+func codes(m mui.Modifiers, ks ...mui.Key) []mui.KeyCode {
+	held, _ := pressed(m, ks...)
+	var out []mui.KeyCode
+	for _, u := range held {
+		out = append(out, mui.KeyCode(u))
+	}
+	return out
 }
 
 func keys(evs []input.Event) []input.KeyEvent {

@@ -432,6 +432,10 @@ type engine struct {
 	// a frame.
 	keysHeld []heldKey
 	keysRead bool
+	// codesHeld are the keys held by position (Context.CodesDown), and
+	// codesRead tells that the frame read them.
+	codesHeld []heldCode
+	codesRead bool
 	// withinRead tells that the frame read FocusWithin, which follows the
 	// parents its last layout committed: the focus moving as it builds, to
 	// an element it builds for the first time or after the read, draws
@@ -754,6 +758,7 @@ func (rt *engine) runFrame() {
 	rt.frame++
 	rt.input = false
 	rt.focusRead, rt.activeRead, rt.withinRead, rt.keysRead = false, false, false, false
+	rt.settleCodes()
 	rt.stats.begin(rt)
 	now := rt.frameTime()
 	rt.zoomChanged = false
@@ -984,6 +989,11 @@ func (rt *engine) runFrame() {
 		// What a view read of whether an element is in view (watchView)
 		// changed in this commit: built again, once, to read it.
 		rt.viewMoved = false
+		rt.askBuild()
+	}
+	if rt.codesLifted() {
+		// A key tapped between two frames, held in this one: the next lets
+		// go of it, though nothing else asks for a frame.
 		rt.askBuild()
 	}
 	if len(rt.retried) > 0 || len(rt.keys) > 0 {

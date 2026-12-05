@@ -53,6 +53,26 @@ func (l *localKeys) has(m mui.Modifiers, usage uint16) bool {
 	return set != nil && (*set)[ui.ChordOf(m, usage)]
 }
 
+// chordModifiers are the modifiers of mods, HID modifier bits, whichever
+// side holds them, as chords name them.
+func chordModifiers(mods uint8) mui.Modifiers {
+	var m mui.Modifiers
+	for _, p := range []struct {
+		bits uint8
+		mod  mui.Modifiers
+	}{
+		{input.ModLeftControl | input.ModRightControl, mui.Ctrl},
+		{input.ModLeftShift | input.ModRightShift, mui.Shift},
+		{input.ModLeftAlt | input.ModRightAlt, mui.Alt},
+		{input.ModLeftGUI | input.ModRightGUI, mui.Super},
+	} {
+		if mods&p.bits != 0 {
+			m |= p.mod
+		}
+	}
+	return m
+}
+
 // guiModifier is mui.Super when mods, HID modifier bits, hold Cmd or the
 // Windows key.
 func guiModifier(mods uint8) mui.Modifiers {

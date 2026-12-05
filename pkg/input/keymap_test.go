@@ -145,3 +145,29 @@ func TestWindowsScanCodes(t *testing.T) {
 		}
 	}
 }
+
+// TestHostsMapEveryPCKey: Windows and Linux hosts inject every key of a
+// full PC keyboard by position, both sides of each modifier, the keypad's
+// keys apart from the main ones, and the keys of ISO, JIS and ABNT
+// keyboards, as a client sends them (HID page 0x07).
+func TestHostsMapEveryPCKey(t *testing.T) {
+	var usages []uint16
+	for u := KeyA; u <= KeyF24; u++ {
+		if u != KeyNonUSHash && u != KeyPower {
+			usages = append(usages, u)
+		}
+	}
+	usages = append(usages, KeyMute, KeyVolumeUp, KeyVolumeDown, KeyKPComma, KeyInternational1,
+		KeyInternational4, KeyInternational5, KeyLang1, KeyLang2)
+	for u := KeyLeftControl; u <= KeyRightGUI; u++ {
+		usages = append(usages, u)
+	}
+	for _, u := range usages {
+		if scan, ext, vk, ok := windowsScan(u); !ok || scan == 0 && vk == 0 {
+			t.Errorf("Windows host: usage %#x unmapped (scan %#x ext %v vk %#x)", u, scan, ext, vk)
+		}
+		if _, ok := EvdevFromHID(u); !ok {
+			t.Errorf("Linux host: usage %#x unmapped", u)
+		}
+	}
+}
