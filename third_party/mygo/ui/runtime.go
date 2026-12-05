@@ -991,6 +991,11 @@ func (rt *engine) runFrame() {
 		rt.viewMoved = false
 		rt.askBuild()
 	}
+	if rt.codesLifted() {
+		// A key tapped between two frames, held in this one: the next lets
+		// go of it, though nothing else asks for a frame.
+		rt.askBuild()
+	}
 	if len(rt.retried) > 0 || len(rt.keys) > 0 {
 		// The keys retried, and those waiting for an element that took
 		// one (routeKeys), route in a frame built anew, at once.

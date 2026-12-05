@@ -74,8 +74,12 @@ func TestCodesHeldTap(t *testing.T) {
 	if !tt.h.requested.Load() {
 		t.Fatal("a tap asked for no frame")
 	}
-	tt.frame(0)
-	tt.frame(0)
+	if _, more := tt.frame(0); !more {
+		t.Fatal("the frame that saw the tap asked for none to let go of it")
+	}
+	if built, more := tt.frame(0); !built || more {
+		t.Fatalf("the frame that let go of the tap: built %v, asked for another %v", built, more)
+	}
 	if len(frames) != 2 || !slices.Equal(frames[0], []KeyCode{CodeCapsLock}) || frames[1] != nil {
 		t.Fatalf("Caps Lock tapped between frames: %v", frames)
 	}

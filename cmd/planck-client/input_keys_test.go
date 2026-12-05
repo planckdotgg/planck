@@ -193,3 +193,25 @@ func TestForwarderLocalChordByLayout(t *testing.T) {
 		t.Errorf("Ctrl+Alt+semicolon, no hotkey, was not sent: %v", keys(got))
 	}
 }
+
+// TestForwarderLocalChordByLayoutKeepsOneKey: a key pressed while a chord
+// taken by the layout's key is held, in its frame or after, goes to the
+// host.
+func TestForwarderLocalChordByLayoutKeepsOneKey(t *testing.T) {
+	var got []input.Event
+	f := &inputForwarder{send: func(ev input.Event) { got = append(got, ev) }}
+	sent := func(u uint16) bool {
+		return slices.ContainsFunc(got, func(ev input.Event) bool { return ev.Key.Usage == u && ev.Key.Pressed })
+	}
+	f.keyboard([]uint16{input.KeyLeftControl, input.KeyLeftAlt, input.KeySemicolon}, []mui.Key{mui.KeyM})
+	f.keyboard([]uint16{input.KeyLeftControl, input.KeyLeftAlt, input.KeySemicolon, input.KeyX}, []mui.Key{mui.KeyM, mui.KeyX})
+	if sent(input.KeySemicolon) || !sent(input.KeyX) {
+		t.Errorf("X pressed after Ctrl+Alt+M by layout: %v", keys(got))
+	}
+	f.keyboard(nil, nil)
+	got = nil
+	f.keyboard([]uint16{input.KeyLeftControl, input.KeyLeftAlt, input.KeySemicolon, input.KeyX}, []mui.Key{mui.KeyM, mui.KeyX})
+	if !sent(input.KeySemicolon) && !sent(input.KeyX) {
+		t.Errorf("X pressed with Ctrl+Alt+M by layout in one frame: both kept: %v", keys(got))
+	}
+}

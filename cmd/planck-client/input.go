@@ -45,6 +45,9 @@ type inputForwarder struct {
 	// they go up. held and next are scratch.
 	keys, kept, held, next []uint16
 	mods                   uint8
+	// named are the keys held as the layout names them, as the last frame
+	// found them.
+	named []mui.Key
 	// over is whether the host has the pointer's position x, y.
 	over bool
 	x, y uint16
@@ -409,7 +412,7 @@ func (f *inputForwarder) streamEnded() {
 	f.edges = f.edges[:0]
 	f.edgeMu.Unlock()
 	f.buttons = 0
-	f.keys, f.kept, f.mods = f.keys[:0], f.kept[:0], 0
+	f.keys, f.kept, f.named, f.mods = f.keys[:0], f.kept[:0], f.named[:0], 0
 	f.over, f.relative = false, false
 	f.lastMeta, f.metaEpoch, f.lastFrame = sessionMeta{}, 0, frameKey{}
 	f.warp = warpPin{}
@@ -551,7 +554,9 @@ func (f *inputForwarder) keysFrame(codes []mui.KeyCode, keys []mui.Key, active b
 // frame: modifiers first going down, as they were pressed, and last coming
 // up. A key pressed with a local chord's modifiers stays on this device
 // when the chord names its position, or the key the layout types there
-// (keys), as the window's shortcuts take it.
+// (keys), as the window's shortcuts take it: a chord's key pressed by the
+// layout keeps one key pressed in the same frame, as keys tells no
+// position.
 func (f *inputForwarder) keyboard(held []uint16, keys []mui.Key) {
 	var mods uint8
 	for _, u := range held {
@@ -566,9 +571,17 @@ func (f *inputForwarder) keyboard(held []uint16, keys []mui.Key) {
 	chord := chordModifiers(mods)
 	layoutLocal := slices.ContainsFunc(keys, func(k mui.Key) bool {
 		u, ok := hidUsage[k]
-		return ok && f.local.has(chord, u)
+		return ok && !slices.Contains(f.named, k) && f.local.has(chord, u)
 	})
-	local := func(u uint16) bool { return layoutLocal || f.local.has(chord, u) }
+	f.named = append(f.named[:0], keys...)
+	local := func(u uint16) bool {
+		if f.local.has(chord, u) {
+			return true
+		}
+		was := layoutLocal
+		layoutLocal = false
+		return was
+	}
 	for _, u := range f.keys {
 		if !slices.Contains(held, u) {
 			f.key(u, false, f.mods)

@@ -86,6 +86,12 @@ func (rt *engine) settleCodes() {
 	rt.codesHeld = slices.DeleteFunc(rt.codesHeld, func(h heldCode) bool { return h.up && (h.seen || !read) })
 }
 
+// codesLifted reports whether a frame read a code let go of, which the
+// next frame lets go of in turn.
+func (rt *engine) codesLifted() bool {
+	return slices.ContainsFunc(rt.codesHeld, func(h heldCode) bool { return h.up && h.seen })
+}
+
 func codeModifier(code KeyCode) Modifiers {
 	switch code {
 	case CodeShiftLeft, CodeShiftRight:
