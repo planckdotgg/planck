@@ -26,6 +26,12 @@ func TestWinTapEvent(t *testing.T) {
 		{"Tab", kbdLLHook{vk: 0x09}, tapEvent{usage: input.KeyTab, down: true, chord: mui.Alt}, true},
 		{"keypad Enter", kbdLLHook{vk: 0x0D, flags: llkhfExtended}, tapEvent{usage: input.KeyKPEnter, down: true}, true},
 		{"no HID usage", kbdLLHook{vk: 0xFF}, tapEvent{}, false},
+		{"left Shift", kbdLLHook{vk: 0xA0, scan: 0x2A}, tapEvent{usage: input.KeyLeftShift, down: true}, true},
+		{"right Shift", kbdLLHook{vk: 0xA1, scan: 0x36}, tapEvent{usage: input.KeyRightShift, down: true}, true},
+		{"Shift made up around the keypad", kbdLLHook{vk: 0xA0, scan: 0x2A, flags: llkhfExtended | llkhfUp}, tapEvent{}, false},
+		{"Enter", kbdLLHook{vk: 0x0D, scan: 0x1C}, tapEvent{usage: input.KeyEnter, down: true}, true},
+		{"keypad 7, Num Lock off", kbdLLHook{vk: 0x24, scan: 0x47}, tapEvent{usage: input.KeyKP7, down: true}, true},
+		{"Home", kbdLLHook{vk: 0x24, scan: 0x47, flags: llkhfExtended}, tapEvent{usage: input.KeyHome, down: true}, true},
 	} {
 		chord := c.want.chord
 		got, ok := winTapEvent(&c.kb, chord)

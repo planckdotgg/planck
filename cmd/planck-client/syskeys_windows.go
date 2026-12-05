@@ -151,8 +151,13 @@ func (h *winHook) handle(kb *kbdLLHook) bool {
 
 // winTapEvent reads a low-level hook's key. Its VK tells the side of each
 // modifier, as VK_LSHIFT, and the extended flag the keypad's keys from the
-// others.
+// others. The E0-prefixed left Shift is no key: Windows makes it up around
+// a keypad key typed with Shift and Num Lock on, which the host makes up
+// for itself.
 func winTapEvent(kb *kbdLLHook, chord mui.Modifiers) (tapEvent, bool) {
+	if kb.scan == 0x2A && kb.flags&llkhfExtended != 0 {
+		return tapEvent{}, false
+	}
 	usage, ok := input.HIDFromWindows(uint16(kb.vk), kb.flags&llkhfExtended != 0)
 	if !ok {
 		return tapEvent{}, false
