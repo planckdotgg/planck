@@ -6,8 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
+	"github.com/planckdotgg/planck/pkg/discovery"
 )
 
 const (
@@ -41,13 +43,14 @@ const (
 // sparklines ten times a second.
 type metricsWindow struct {
 	shown, compact, placed bool
-	// at is where the window was left. pos is where it is drawn: at, held
-	// inside the view, or where a drag has it; only a drag's end changes
-	// at. pull is how far a press on the head moved short of metricsSlop.
-	at       Placement
-	pos      mui.Point
-	pull     mui.Point
-	dragging bool
+	// at is where the window was left. pos is where a drag has it; only a
+	// drag's end changes at. pressAt is where the press on the head went
+	// down, in the window, and pressPos where the window was then.
+	at                Placement
+	pos               mui.Point
+	pressAt, pressPos mui.Point
+	pressing          bool
+	dragging          bool
 
 	samples  [5][sparkLen]float32
 	head, n  int
@@ -55,8 +58,7 @@ type metricsWindow struct {
 	textAt   time.Time
 	text     metricsText
 	paths    [5]mui.Path
-	draws    [5]func(*mui.Painter, mui.Rect)
-	sparkCol [5]mui.Color
+	sparkCol [5]style.Color
 
 	dropped   uint64
 	droppedAt time.Time
@@ -73,8 +75,7 @@ type metricsText struct {
 }
 
 func (w *metricsWindow) begin(l OverlayLayout, vw, vh float32) {
-	draws := w.draws
-	*w = metricsWindow{shown: l.Metrics, compact: l.MetricsCompact || vh < compactBelow, draws: draws}
+	*w = metricsWindow{shown: l.Metrics, compact: l.MetricsCompact || vh < compactBelow}
 	switch {
 	case l.MetricsPlace.set():
 		w.at, w.placed = l.MetricsPlace, true
@@ -157,6 +158,17 @@ func (w *metricsWindow) bounds(vw, vh float32, dock DockEdge) mui.Rect {
 	return mui.Rect{X: x0, Y: y0, W: max(x1-x0, 0), H: max(y1-y0, 0)}
 }
 
+// metricsPos is where the window draws: where a drag has it, else where
+// it was left, held inside the view.
+func (o *overlay) metricsPos() mui.Point {
+	w := &o.metrics
+	if w.dragging {
+		return w.pos
+	}
+	sw, sh := w.size()
+	return clampPoint(w.at.resolve(o.vw, o.vh, sw, sh), w.bounds(o.vw, o.vh, o.dock))
+}
+
 func clampPoint(p mui.Point, b mui.Rect) mui.Point {
 	return mui.Point{X: min(max(p.X, b.X), b.X+b.W), Y: min(max(p.Y, b.Y), b.Y+b.H)}
 }
@@ -193,8 +205,9 @@ func abs32(v float32) float32 {
 }
 
 // sample keeps the stage times for the sparklines and formats the reading
-// when their ticks are due.
-func (w *metricsWindow) sample(c *mui.Context, tel Telemetry, now time.Time) {
+// when their ticks are due. It reports what it did, and how long until
+// the next tick.
+func (w *metricsWindow) sample(tel Telemetry, now time.Time) (sampled, formatted bool, next time.Duration) {
 	if tel.FramesDropped > w.dropped {
 		w.droppedAt = now
 	}
@@ -206,12 +219,20 @@ func (w *metricsWindow) sample(c *mui.Context, tel Telemetry, now time.Time) {
 		}
 		w.head = (w.head + 1) % sparkLen
 		w.n = min(w.n+1, sparkLen)
+		sampled = true
 	}
 	if !now.Before(w.textAt) {
 		w.textAt = now.Add(textEvery)
 		w.text = readMetrics(tel, now.Sub(w.droppedAt) < time.Second && !w.droppedAt.IsZero())
+		for i, s := range stages(tel) {
+			w.sparkCol[i] = s.col
+		}
+		if w.text.dropping {
+			w.sparkCol[4] = theme.RoleFault
+		}
+		formatted = true
 	}
-	c.After(min(w.sampleAt.Sub(now), w.textAt.Sub(now)))
+	return sampled, formatted, min(w.sampleAt.Sub(now), w.textAt.Sub(now))
 }
 
 // compactTotal is the glass-to-glass figure for the compact slot, which
@@ -272,7 +293,7 @@ func readMetrics(tel Telemetry, dropping bool) metricsText {
 
 // figureColor is glass to glass in ember, or the state that degrades it,
 // which a chip names as well.
-func (t *metricsText) figureColor() (mui.Color, string) {
+func (t *metricsText) figureColor() (style.Color, string) {
 	switch {
 	case t.dropping:
 		return theme.RoleFault, "dropping"
@@ -282,235 +303,296 @@ func (t *metricsText) figureColor() (mui.Color, string) {
 	return theme.RoleAccent, ""
 }
 
+// metricsReading is the window's reading, which its bindings follow: it
+// changes on the 4 Hz tick.
+type metricsReading func() *metricsText
+
 // metricsView draws the window where it was left, kept inside the view;
-// only its head drags it.
-func (a *App) metricsView(c *mui.Context, tel Telemetry, now time.Time) {
+// only its head drags it. While it shows it samples the stream ten times
+// a second and formats the reading four times.
+func (a *App) metricsView() {
+	c := a.ovlC
 	o := &a.ovl
 	w := &o.metrics
-	w.sample(c, tel, now)
-	if w.draws[0] == nil {
-		for i := range w.draws {
-			w.draws[i] = func(p *mui.Painter, r mui.Rect) { w.drawSpark(p, r, i) }
+	gen := mui.NewSignal[uint64](0)
+	reading := metricsReading(func() *metricsText { gen.Get(); return &w.text })
+	var sparks []mui.Element
+	var cancel func()
+	var tick func()
+	tick = func() {
+		sampled, formatted, next := w.sample(a.backend.Telemetry(), c.Now())
+		if sampled {
+			for _, s := range sparks {
+				s.Repaint()
+			}
 		}
+		if formatted {
+			gen.Set(gen.Peek() + 1)
+		}
+		cancel = c.After(next, tick)
 	}
-	b := w.bounds(o.vw, o.vh, o.dock)
-	sw, sh := w.size()
-	if !w.dragging {
-		w.pos = clampPoint(w.at.resolve(o.vw, o.vh, sw, sh), b)
-	}
-	win := mui.Column(c.Key("metrics-window")).Absolute().Left(w.pos.X).Top(w.pos.Y).Size(sw, sh).
-		Radius(theme.RadiusMd).Clip().Background(theme.HUDGlass).Border(1, theme.HUDEdge).
-		Shadow(0, 16, 40, 0, theme.FloatShadow).Label("Metrics")
+	w.sampleAt, w.textAt = time.Time{}, time.Time{}
+	_, _, next := w.sample(a.backend.Telemetry(), c.Now())
+	cancel = c.After(next, tick)
+	mui.OnCleanup(func() { cancel() })
+
+	size := func() (float32, float32) { return a.ovlTracks().metrics.size() }
+	win := mui.Column().Label("Metrics").Style(style.Position(style.Absolute), style.Radius(theme.RadiusMd), style.Overflow(style.Clip),
+		style.Background(theme.HUDGlass), style.BorderWidth(1), style.BorderColor(theme.HUDEdge),
+		style.Shadow(style.BoxShadow{Y: 16, Blur: 40, Color: theme.FloatShadow}),
+		style.Dynamic(func() style.Attr {
+			p := a.ovlTracks().metricsPos()
+			sw, sh := size()
+			return style.Of(style.Left(p.X), style.Top(p.Y), style.Width(sw), style.Height(sh))
+		}))
+	// The window takes the presses on it, its body's too, which the
+	// stream under it must not get.
+	win.OnPointer(func(mui.PointerEvent) {})
 	win.Children(func() {
-		var head mui.Element
-		if w.compact {
-			head = a.compactMetrics(c, tel)
-		} else {
-			head = a.metricsHead(c, tel)
-			a.metricsBody(c, tel)
-		}
-		a.dragMetrics(head, b)
+		mui.DynamicOn(func() bool { return a.ovlTracks().metrics.compact }, func(compact bool) {
+			sparks = sparks[:0]
+			if compact {
+				a.dragMetrics(a.compactMetrics(reading))
+				return
+			}
+			a.dragMetrics(a.metricsHead())
+			sparks = a.metricsBody(reading)
+		})
 	})
 }
 
-// dragMetrics moves the window by its head alone, pulls it into a corner
-// it is let go near, and anchors it where it rests.
-func (a *App) dragMetrics(head mui.Element, b mui.Rect) {
+// dragMetrics moves the window by its head alone, once a press on it
+// moved metricsSlop, pulls it into a corner it is let go near, and
+// anchors it where it rests.
+func (a *App) dragMetrics(head mui.Element) {
 	o := &a.ovl
 	w := &o.metrics
-	dx, dy, pressed := head.Dragged()
-	switch {
-	case pressed && w.dragging:
-		w.pos = clampPoint(mui.Point{X: w.pos.X + dx, Y: w.pos.Y + dy}, b)
-	case pressed:
-		w.pull = mui.Point{X: w.pull.X + dx, Y: w.pull.Y + dy}
-		if float32(math.Hypot(float64(w.pull.X), float64(w.pull.Y))) >= metricsSlop {
+	head.OnPointer(func(ev mui.PointerEvent) {
+		if ev.Button != 0 {
+			return
+		}
+		b := w.bounds(o.vw, o.vh, o.dock)
+		switch ev.Kind {
+		case mui.PointerPress:
+			w.pressing, w.pressAt, w.pressPos = true, ev.Window, o.metricsPos()
+		case mui.PointerMove:
+			if !w.pressing {
+				return
+			}
+			dx, dy := ev.Window.X-w.pressAt.X, ev.Window.Y-w.pressAt.Y
+			if !w.dragging && float32(math.Hypot(float64(dx), float64(dy))) < metricsSlop {
+				return
+			}
 			w.dragging = true
-			w.pos = clampPoint(mui.Point{X: w.pos.X + w.pull.X, Y: w.pos.Y + w.pull.Y}, b)
-			w.pull = mui.Point{}
+			w.pos = clampPoint(mui.Point{X: w.pressPos.X + dx, Y: w.pressPos.Y + dy}, b)
+			a.ovlStep()
+		case mui.PointerRelease, mui.PointerCancel:
+			w.pressing = false
+			if !w.dragging {
+				return
+			}
+			w.dragging = false
+			if p := snapCorner(w.pos, b); p != (mui.Point{}) {
+				w.pos = p
+			}
+			sw, sh := w.size()
+			w.at = placementAt(w.pos, sw, sh, o.vw, o.vh, b, metricsInset)
+			a.ovlStep()
 		}
-	case w.dragging:
-		w.dragging = false
-		if p := snapCorner(w.pos, b); p != (mui.Point{}) {
-			w.pos = p
-		}
-		sw, sh := w.size()
-		w.at = placementAt(w.pos, sw, sh, o.vw, o.vh, b, metricsInset)
-	default:
-		w.pull = mui.Point{}
-	}
+	})
 }
 
-func grip(c *mui.Context) {
-	mui.Box(c).Size(10, 14).Shrink(0).Draw(func(p *mui.Painter, r mui.Rect) {
+func grip() {
+	mui.Box().Style(style.Width(10), style.Height(14), style.NoShrink(true)).Draw(func(p *mui.Painter, r mui.Rect) {
 		for i, l := range [4]float32{10, 7, 10, 5} {
 			p.Fill(mui.Rect{X: r.X, Y: r.Y + float32(i*4), W: l, H: 2}, theme.Carbon500, 0)
 		}
 	})
 }
 
-func iconButton(c *mui.Context, label string, icon *mui.SVG, size float32, rotate float32) mui.Element {
-	b := mui.ButtonBase(c).Size(size, size).Radius(4).AlignItems(mui.Center).Justify(mui.Center).Label(label).
-		Cursor(mui.CursorPointer)
-	if b.Hovered() {
-		b.Background(theme.HUDRowHover)
-	}
+func iconButton(label string, icon *mui.SVG, size float32, rotate float32) mui.Element {
+	b := mui.ButtonBase().Label(label).Style(style.Width(size), style.Height(size), style.Radius(4), style.Align(style.Center),
+		style.Justify(style.Center), style.Cursor(style.CursorPointer), style.NoShrink(true),
+		style.Hover(style.Background(theme.HUDRowHover)))
 	b.Children(func() {
-		ic := mui.Icon(c, icon).Size(12, 12).TextColor(theme.RoleText2)
-		if rotate != 0 {
-			ic.Rotate(rotate)
-		}
+		mui.Icon(icon).Style(style.Width(12), style.Height(12), style.TextColor(theme.RoleText2), style.Rotate(rotate))
 	})
 	return b
 }
 
-func (a *App) metricsHead(c *mui.Context, tel Telemetry) mui.Element {
-	w := &a.ovl.metrics
-	return mui.Row(c.Key("metrics-head")).FillWidth().Height(34).Padding(0, 6, 0, 10).Gap(8).AlignItems(mui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(theme.HUDDivider).Cursor(mui.CursorGrab).Label("Metrics window bar").Children(func() {
-		grip(c)
-		mui.Text(c, tel.HostName).Font(theme.FontUI).FontSize(theme.TextCaption + 1).FontWeight(600).TextColor(theme.RoleText).SingleLine().MinWidth(0).Shrink(1)
-		pathBadge(c, tel.PathKind, pathLabel(tel.PathKind), theme.TextMicro).Shrink(0)
-		mui.Box(c).Grow(1)
-		if iconButton(c, "Compact metrics", theme.IconChevron, 20, 180).Shrink(0).Clicked() {
-			w.compact = true
-		}
-		if iconButton(c, "Close metrics", theme.IconClose, 20, 0).Shrink(0).Clicked() {
-			w.shown = false
-		}
-	})
-}
-
-func (a *App) compactMetrics(c *mui.Context, tel Telemetry) mui.Element {
-	w := &a.ovl.metrics
-	t := &w.text
-	col, state := t.figureColor()
-	return mui.Row(c.Key("metrics-head")).Fill().Padding(0, 8).Gap(7).AlignItems(mui.Center).Cursor(mui.CursorGrab).
-		Label("Metrics window bar").Children(func() {
-		grip(c)
-		mui.Row(c).AlignItems(mui.Baseline).Gap(2).Width(compactLatencyW).Shrink(0).Label(state).Children(func() {
-			mui.Row(c).Width(compactLatencyNumW).Justify(mui.End).Shrink(0).Children(func() {
-				mono(c, t.compactTotal()).FontSize(15).FontWeight(500).TextColor(col).Shrink(0)
-			})
-			mono(c, "ms").FontSize(theme.TextMicro).TextColor(theme.RoleText3).Shrink(0)
-		})
-		mui.Box(c).Size(1, 16).Background(theme.RoleText.Alpha(0.12))
-		mui.Row(c).AlignItems(mui.Baseline).Gap(2).Width(compactFPSW).Shrink(0).Children(func() {
-			mui.Row(c).Width(compactFPSNumW).Justify(mui.End).Shrink(0).Children(func() {
-				mono(c, t.fps).FontSize(theme.TextCaption).Shrink(0)
-			})
-			mono(c, "fps").FontSize(theme.TextMicro).TextColor(theme.RoleText3).Shrink(0)
-		})
-		mui.Box(c).Size(1, 16).Background(theme.RoleText.Alpha(0.12))
-		mui.Row(c).Gap(4).AlignItems(mui.Center).Grow(1).Shrink(0).Label(pathLabel(tel.PathKind)).Children(func() {
-			mui.Box(c).Size(6, 6).Radius(3).Background(signalColor(tel.PathKind))
-			mono(c, pathShort(tel.PathKind)).FontSize(theme.TextMicro).TextColor(signalColor(tel.PathKind)).Shrink(0)
-		})
-		if iconButton(c, "Expand metrics", theme.IconChevron, 18, 0).Shrink(0).Clicked() {
-			w.compact = false
-		}
-	})
-}
-
-func (a *App) metricsBody(c *mui.Context, tel Telemetry) {
-	w := &a.ovl.metrics
-	t := &w.text
-	small := func(s string, col mui.Color) mui.Element {
-		return mono(c, s).FontSize(theme.TextMini).TextColor(col)
+// setMetrics changes the window from a handler and moves the overlay on.
+func (a *App) setMetrics(fn func(w *metricsWindow)) func() {
+	return func() {
+		fn(&a.ovl.metrics)
+		a.ovlStep()
 	}
-	mui.Column(c).FillWidth().Padding(10, 12, 0, 12).Gap(3).Children(func() {
-		mui.Row(c).FillWidth().Children(func() {
-			small(t.format, theme.RoleText2).Grow(1)
-			small(t.gpu, theme.RoleText3)
+}
+
+func (a *App) metricsHead() mui.Element {
+	path := func() discovery.PathKind { return a.tel().PathKind }
+	return mui.Row().Label("Metrics window bar").Style(style.Width(style.Fill), style.Height(34), style.Padding(0, 6, 0, 10), style.Gap(8),
+		style.Align(style.Center), style.BorderWidth(0, 0, 1, 0), style.BorderColor(theme.HUDDivider), style.Cursor(style.CursorGrab)).Children(func() {
+		grip()
+		mui.Text(func() string { return a.tel().HostName }).Style(style.Font(theme.FontUI), style.FontSize(theme.TextCaption+1),
+			style.FontWeight(600), style.TextColor(theme.RoleText), style.SingleLine(true), style.MinWidth(0), style.Shrink(1))
+		pathBadge(path, func() string { return pathLabel(path()) }, theme.TextMicro).Style(style.NoShrink(true))
+		mui.Box().Style(style.Grow(1))
+		iconButton("Compact metrics", theme.IconChevron, 20, 180).OnClick(a.setMetrics(func(w *metricsWindow) { w.compact = true }))
+		iconButton("Close metrics", theme.IconClose, 20, 0).OnClick(a.setMetrics(func(w *metricsWindow) { w.shown = false }))
+	})
+}
+
+func (a *App) compactMetrics(t metricsReading) mui.Element {
+	path := func() discovery.PathKind { return a.tel().PathKind }
+	figure := func() style.Color { c, _ := t().figureColor(); return c }
+	return mui.Row().Label("Metrics window bar").Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(0, 8), style.Gap(7),
+		style.Align(style.Center), style.Cursor(style.CursorGrab)).Children(func() {
+		grip()
+		mui.Row().Label(func() string { _, s := t().figureColor(); return s }).Style(style.Align(style.Baseline), style.Gap(2),
+			style.Width(compactLatencyW), style.NoShrink(true)).Children(func() {
+			mui.Row().Style(style.Width(compactLatencyNumW), style.Justify(style.End), style.NoShrink(true)).Children(func() {
+				mono(func() string { return t().compactTotal() }).Style(style.FontSize(15), style.FontWeight(500), style.NoShrink(true),
+					style.Dynamic(func() style.Attr { return style.TextColor(figure()) }))
+			})
+			mono("ms").Style(style.FontSize(theme.TextMicro), style.TextColor(theme.RoleText3), style.NoShrink(true))
 		})
-		mui.Row(c).FillWidth().Children(func() {
-			small(t.size, theme.RoleText2).Grow(1)
-			small(t.datagram, theme.RoleText3)
+		mui.Box().Style(style.Width(1), style.Height(16), style.Background(theme.RoleText.Alpha(0.12)))
+		mui.Row().Style(style.Align(style.Baseline), style.Gap(2), style.Width(compactFPSW), style.NoShrink(true)).Children(func() {
+			mui.Row().Style(style.Width(compactFPSNumW), style.Justify(style.End), style.NoShrink(true)).Children(func() {
+				mono(func() string { return t().fps }).Style(style.FontSize(theme.TextCaption), style.NoShrink(true))
+			})
+			mono("fps").Style(style.FontSize(theme.TextMicro), style.TextColor(theme.RoleText3), style.NoShrink(true))
+		})
+		mui.Box().Style(style.Width(1), style.Height(16), style.Background(theme.RoleText.Alpha(0.12)))
+		col := style.Dynamic(func() style.Attr {
+			return style.Of(style.TextColor(signalColor(path())), style.Background(signalColor(path())))
+		})
+		mui.Row().Label(func() string { return pathLabel(path()) }).Style(style.Gap(4), style.Align(style.Center), style.Grow(1),
+			style.NoShrink(true)).Children(func() {
+			mui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), col)
+			mono(func() string { return pathShort(path()) }).Style(style.FontSize(theme.TextMicro), style.NoShrink(true),
+				style.Dynamic(func() style.Attr { return style.TextColor(signalColor(path())) }))
+		})
+		iconButton("Expand metrics", theme.IconChevron, 18, 0).OnClick(a.setMetrics(func(w *metricsWindow) { w.compact = false }))
+	})
+}
+
+// metricsBody is the full window under its head. It returns the
+// sparklines, which the sampling tick draws again.
+func (a *App) metricsBody(t metricsReading) []mui.Element {
+	w := &a.ovl.metrics
+	small := func(s func() string, col style.Color) mui.Element {
+		return mono(s).Style(style.FontSize(theme.TextMini), style.TextColor(col))
+	}
+	mui.Column().Style(style.Width(style.Fill), style.Padding(10, 12, 0, 12), style.Gap(3)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill)).Children(func() {
+			small(func() string { return t().format }, theme.RoleText2).Style(style.Grow(1))
+			small(func() string { return t().gpu }, theme.RoleText3)
+		})
+		mui.Row().Style(style.Width(style.Fill)).Children(func() {
+			small(func() string { return t().size }, theme.RoleText2).Style(style.Grow(1))
+			small(func() string { return t().datagram }, theme.RoleText3)
 		})
 	})
-	col, state := t.figureColor()
-	mui.Row(c).FillWidth().Padding(12, 12, 0, 12).AlignItems(mui.Baseline).Gap(4).Children(func() {
-		mono(c, t.total).FontSize(theme.TextReadout).FontWeight(500).TextColor(col).Label("Glass to glass " + t.total + " ms")
-		mono(c, "ms").FontSize(theme.TextCaption).TextColor(theme.RoleText3)
-		if state != "" {
-			mui.Row(c).Height(18).PaddingX(7).AlignItems(mui.Center).Radius(theme.RadiusPill).Border(1, col.Alpha(0.55)).Children(func() {
-				mono(c, state).FontSize(theme.TextMicro).TextColor(col)
+	figure := func() style.Color { c, _ := t().figureColor(); return c }
+	state := func() string { _, s := t().figureColor(); return s }
+	mui.Row().Style(style.Width(style.Fill), style.Padding(12, 12, 0, 12), style.Align(style.Baseline), style.Gap(4)).Children(func() {
+		mono(func() string { return t().total }).Label(func() string { return "Glass to glass " + t().total + " ms" }).
+			Style(style.FontSize(theme.TextReadout), style.FontWeight(500), style.Dynamic(func() style.Attr { return style.TextColor(figure()) }))
+		mono("ms").Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText3))
+		mui.Show(func() bool { return state() != "" }, func() {
+			mui.Row().Style(style.Height(18), style.PaddingX(7), style.Align(style.Center), style.Radius(theme.RadiusPill), style.BorderWidth(1),
+				style.Dynamic(func() style.Attr { return style.BorderColor(figure().Alpha(0.55)) })).Children(func() {
+				mono(state).Style(style.FontSize(theme.TextMicro), style.Dynamic(func() style.Attr { return style.TextColor(figure()) }))
+			})
+		})
+		mui.Box().Style(style.Grow(1))
+		mui.Text("glass to glass").Style(style.Font(theme.FontUI), style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText3),
+			style.SingleLine(true))
+	})
+	mui.Box().Style(style.Width(style.Fill), style.Padding(10, 12, 0, 12)).Children(func() { stageBar(a.tel) })
+	var sparks []mui.Element
+	mui.Column().Style(style.Width(style.Fill), style.Padding(11, 12, 0, 12), style.Gap(3)).Children(func() {
+		for i, s := range stages(Telemetry{}) {
+			mui.Row().Label(s.title).Style(style.Width(style.Fill), style.Height(19), style.Align(style.Center), style.Gap(8)).Children(func() {
+				mui.Box().Style(style.Width(2), style.Height(10), style.Radius(1), style.Background(s.col))
+				mui.Text(s.title).Style(style.Font(theme.FontUI), style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText2),
+					style.Width(54), style.SingleLine(true))
+				sp := mui.Box().Style(style.Width(54), style.Height(12))
+				sp.Draw(func(p *mui.Painter, r mui.Rect) { w.drawSpark(p, r, i) })
+				sparks = append(sparks, sp)
+				mui.Box().Style(style.Grow(1))
+				mono(func() string { return t().stages[i] }).Style(style.FontSize(theme.TextCaption))
+				mono("ms").Style(style.FontSize(theme.TextMicro), style.TextColor(theme.RoleText3), style.NoShrink(true))
 			})
 		}
-		mui.Box(c).Grow(1)
-		mui.Text(c, "glass to glass").Font(theme.FontUI).FontSize(theme.TextCaption).TextColor(theme.RoleText3).SingleLine()
 	})
-	mui.Box(c).FillWidth().Padding(10, 12, 0, 12).Children(func() { stageBar(c, tel) })
-	w.sparkCol = [5]mui.Color{}
-	mui.Column(c).FillWidth().Padding(11, 12, 0, 12).Gap(3).Children(func() {
-		for i, s := range stages(tel) {
-			w.sparkCol[i] = s.col
-			if i == 4 && t.dropping {
-				w.sparkCol[i] = theme.RoleFault
-			}
-			mui.Row(c).FillWidth().Height(19).AlignItems(mui.Center).Gap(8).Label(s.title).Children(func() {
-				mui.Box(c).Size(2, 10).Radius(1).Background(s.col)
-				mui.Text(c, s.title).Font(theme.FontUI).FontSize(theme.TextCaption).TextColor(theme.RoleText2).Width(54).SingleLine()
-				mui.Box(c).Size(54, 12).Draw(w.draws[i])
-				mui.Box(c).Grow(1)
-				mono(c, t.stages[i]).FontSize(theme.TextCaption)
-				mono(c, "ms").FontSize(theme.TextMicro).TextColor(theme.RoleText3).Shrink(0)
-			})
-		}
-	})
-	mui.Column(c).FillWidth().Padding(12, 12, 0, 12).Gap(9).Children(func() {
-		mui.Box(c).FillWidth().Height(1).Background(theme.HUDDivider)
-		mui.Row(c).FillWidth().Height(28).Children(func() {
-			lossCol, fecCol := theme.RoleText, theme.RoleText
-			if t.lossy {
-				lossCol = theme.RoleFault
-			}
-			if t.fecRaised {
-				fecCol = theme.RoleRelay
-			}
-			healthCell(c, "BITRATE", t.bitrate, "Mbps", theme.RoleText, false)
-			healthCell(c, "LOSS", t.loss, "%", lossCol, true)
-			healthCell(c, "FEC", t.fec, "%", fecCol, true)
-			healthCell(c, "RTT", t.rtt, "ms", theme.RoleText, true)
+	mui.Column().Style(style.Width(style.Fill), style.Padding(12, 12, 0, 12), style.Gap(9)).Children(func() {
+		mui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(theme.HUDDivider))
+		mui.Row().Style(style.Width(style.Fill), style.Height(28)).Children(func() {
+			healthCell("BITRATE", func() string { return t().bitrate }, "Mbps", fixed(theme.RoleText), false)
+			healthCell("LOSS", func() string { return t().loss }, "%", func() style.Color {
+				if t().lossy {
+					return theme.RoleFault
+				}
+				return theme.RoleText
+			}, true)
+			healthCell("FEC", func() string { return t().fec }, "%", func() style.Color {
+				if t().fecRaised {
+					return theme.RoleRelay
+				}
+				return theme.RoleText
+			}, true)
+			healthCell("RTT", func() string { return t().rtt }, "ms", fixed(theme.RoleText), true)
 		})
-		frac := t.ceilingFrac
-		mui.Box(c).FillWidth().Height(3).Draw(func(p *mui.Painter, r mui.Rect) {
+		bar := mui.Box().Style(style.Width(style.Fill), style.Height(3))
+		bar.Draw(func(p *mui.Painter, r mui.Rect) {
 			p.Fill(r, theme.RoleHover, 2)
-			p.Fill(mui.Rect{X: r.X, Y: r.Y, W: r.W * frac, H: r.H}, theme.RoleAccent.Alpha(0.55), 2)
+			p.Fill(mui.Rect{X: r.X, Y: r.Y, W: r.W * w.text.ceilingFrac, H: r.H}, theme.RoleAccent.Alpha(0.55), 2)
+		})
+		repaintOn(bar, func() { t() })
+	})
+	mui.Box().Style(style.Grow(1))
+	mui.Row().Style(style.Width(style.Fill), style.Height(28), style.Padding(0, 10, 0, 12), style.Align(style.Center),
+		style.BorderWidth(1, 0, 0, 0), style.BorderColor(theme.HUDDivider)).Children(func() {
+		mono(func() string {
+			foot := "drag the bar"
+			if c := t().ceiling; c != "" {
+				foot += " · " + c
+			}
+			return foot
+		}).Style(style.FontSize(theme.TextMicro), style.TextColor(theme.RoleText3), style.Grow(1))
+		k := a.keyOf(HotkeyMetrics)
+		mui.Show(func() bool { return k() != "" }, func() {
+			mui.Row().Style(style.Height(16), style.PaddingX(4), style.Align(style.Center), style.Radius(3), style.BorderWidth(1),
+				style.BorderColor(theme.RoleBorder)).Children(func() {
+				mono(k).Style(style.FontSize(theme.TextMicro), style.TextColor(theme.RoleText3))
+			})
 		})
 	})
-	mui.Box(c).Grow(1)
-	mui.Row(c).FillWidth().Height(28).Padding(0, 10, 0, 12).AlignItems(mui.Center).BorderWidth(1, 0, 0, 0).BorderColor(theme.HUDDivider).Children(func() {
-		foot := "drag the bar"
-		if t.ceiling != "" {
-			foot += " · " + t.ceiling
-		}
-		mono(c, foot).FontSize(theme.TextMicro).TextColor(theme.RoleText3).Grow(1)
-		if k := a.keyLabel(HotkeyMetrics); k != "" {
-			mui.Row(c).Height(16).PaddingX(4).AlignItems(mui.Center).Radius(3).Border(1, theme.RoleBorder).Children(func() {
-				mono(c, k).FontSize(theme.TextMicro).TextColor(theme.RoleText3)
-			})
-		}
-	})
+	return sparks
 }
 
 // healthCell is one reading of the health strip; a fault colours its
 // label, value and unit alike, so the state does not rest on the value's
 // colour alone.
-func healthCell(c *mui.Context, name, value, unit string, col mui.Color, rule bool) {
-	mui.Row(c).Grow(1).Basis(0).FillHeight().Gap(8).Children(func() {
+func healthCell(name string, value func() string, unit string, col func() style.Color, rule bool) {
+	mui.Row().Style(style.Grow(1), style.Basis(0), style.Height(style.Fill), style.Gap(8)).Children(func() {
 		if rule {
-			mui.Box(c).Width(1).FillHeight().Background(theme.HUDDivider)
+			mui.Box().Style(style.Width(1), style.Height(style.Fill), style.Background(theme.HUDDivider))
 		}
-		label := theme.RoleText3
-		if col == theme.RoleFault {
-			label = col
+		label := func() style.Color {
+			if c := col(); c == theme.RoleFault {
+				return c
+			}
+			return theme.RoleText3
 		}
-		mui.Column(c).Gap(2).Label(name + " " + value + " " + unit).Children(func() {
-			mono(c, name).FontSize(theme.TextMicro).LetterSpacing(0.06 * theme.TextMicro).TextColor(label)
-			mui.Row(c).AlignItems(mui.Baseline).Gap(2).Children(func() {
-				mono(c, value).FontSize(theme.TextCaption).TextColor(col)
-				mono(c, unit).FontSize(theme.TextMicro).TextColor(label)
+		mui.Column().Label(func() string { return name + " " + value() + " " + unit }).Style(style.Gap(2)).Children(func() {
+			mono(name).Style(style.FontSize(theme.TextMicro), style.LetterSpacing(0.06*theme.TextMicro),
+				style.Dynamic(func() style.Attr { return style.TextColor(label()) }))
+			mui.Row().Style(style.Align(style.Baseline), style.Gap(2)).Children(func() {
+				mono(value).Style(style.FontSize(theme.TextCaption), style.Dynamic(func() style.Attr { return style.TextColor(col()) }))
+				mono(unit).Style(style.FontSize(theme.TextMicro), style.Dynamic(func() style.Attr { return style.TextColor(label()) }))
 			})
 		})
 	})

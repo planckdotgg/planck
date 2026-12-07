@@ -76,7 +76,7 @@ func TestMenuHostDisplayPickerSays(t *testing.T) {
 	one.tel.Profile = &p
 	_, tt2, _ := newStreamTester(t, one)
 	openMenu(t, tt2)
-	if _, ok := tt2.Access("Host display"); ok {
+	if _, ok := tt2.AccessNamed("Host display"); ok {
 		t.Fatal("a one-display host streaming that display offers a display picker")
 	}
 }
@@ -116,7 +116,7 @@ func TestSettingsHDRAndDisplays(t *testing.T) {
 	if got := f.override(""); got.HDR10 != defaults.ToggleOff {
 		t.Fatalf("HDR10 %q, want off", got.HDR10)
 	}
-	if _, ok := tt.Access("Most windows: 3"); ok {
+	if _, ok := tt.AccessNamed("Most windows: 3"); ok {
 		t.Fatal("the window cap shows while Open all host displays is off")
 	}
 	click(t, tt, "Open all host displays")

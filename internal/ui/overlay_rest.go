@@ -4,6 +4,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 )
@@ -64,7 +65,7 @@ const (
 // markIdleOpacity is the mark's opacity in the button at rest.
 const markIdleOpacity = 0.72
 
-func colorOf(c mui.Color, alpha float32) [4]float32 {
+func colorOf(c style.Color, alpha float32) [4]float32 {
 	return [4]float32{float32(c.R) / 255, float32(c.G) / 255, float32(c.B) / 255, float32(c.A) / 255 * alpha}
 }
 
@@ -117,7 +118,7 @@ func restRect(r mui.Rect) RestRect { return RestRect{X: r.X, Y: r.Y, W: r.W, H: 
 func (a *App) rest(now time.Time) *OverlayRest {
 	o := &a.ovl
 	toast := !o.toast.at.IsZero() && now.Sub(o.toast.at) < toastIn+toastHold+toastOut
-	if o.menuOpen || o.metrics.shown || toast || now.Before(o.tipUntil) {
+	if o.menuOpen.Peek() || o.metrics.shown || toast || now.Before(o.tipUntil) {
 		return nil
 	}
 	return o.restShapes()

@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 )
@@ -43,36 +45,47 @@ const (
 	toastHold  = 2400 * time.Millisecond
 	toastOut   = 110 * time.Millisecond
 	tipFirst   = 4 * time.Second
+	// animFrame is how often the overlay moves on while something of it
+	// moves by the clock: a melt, a fade.
+	animFrame = 16 * time.Millisecond
+	// hookPoll is how often the overlay asks the client's hooks what the
+	// app has no change of to hear: the mouse lock, the system keys, full
+	// screen.
+	hookPoll = 16 * time.Millisecond
 )
 
 var easeOverlay = mui.CubicBezier(0.16, 1, 0.3, 1)
 
-// overlay is the stream overlay's state, read and written by the view
-// alone.
+// overlay is the stream overlay's state. Handlers, timers and Watch
+// applies change it and then move it on (App.ovlStep); the view's
+// bindings read it after App.ovlTracks.
 type overlay struct {
 	hidden   bool
 	toast    toast
 	tipUntil time.Time
-	// cursorLocked is whether the mouse lock was on last frame, and
+	// cursorLocked is whether the mouse lock was on when last asked, and
 	// cursorTold whether this stream's toast said how to release it.
 	cursorLocked, cursorTold bool
 	// sysKeysTold is the system key capture's problem a toast told of.
 	sysKeysTold string
 	// btn is the button's top-left corner in the view while it floats or
 	// is popped out of its dock; off is how far a drag moved it from
-	// there, folded into btn once it comes to rest, and fold is set for
-	// the frame that does it. btnAt is where it floats when not docked,
-	// which btn follows while it is at rest.
+	// there, folded into btn once it comes to rest. btnAt is where it
+	// floats when not docked, which btn follows while it is at rest.
 	btn      mui.Point
 	btnAt    Placement
 	off      mui.Point
-	fold     bool
 	dock     DockEdge
 	dockFrac float32
 	popped   bool
-	// held is whether the button was pressed, dragged or focused last
-	// frame, which keeps it out of its dock.
-	held bool
+	// hover, focused, pressed and dragging are the round button's;
+	// gliding is set while it goes to rest after a drag.
+	hover, focused, pressed, dragging, gliding bool
+	// fold counts the button's places: a drag's end makes it anew where it
+	// came to rest.
+	fold uint64
+	// bounds is where a drag may take the button, from btn.
+	bounds mui.Rect
 	// morph moves the button between its bubble and its tab.
 	morph tween
 	// dwellAt is when the pointer went into the hit zone, leftAt when it
@@ -87,18 +100,17 @@ type overlay struct {
 	releaseFrac float32
 	// target is the edge and place the dragged button's dock target lights,
 	// where letting go docks it.
-	target      DockEdge
-	targetFrac  float32
-	snapFn      func(mui.Point) mui.Point
-	vw, vh      float32
-	menuOpen    bool
-	menuWasOpen bool
-	metrics     metricsWindow
-	saved       OverlayLayout
-	// restAt is what of the button rests this frame, if anything, and
-	// restOpacity the floating button's opacity.
+	target     DockEdge
+	targetFrac float32
+	vw, vh     float32
+	menuOpen   *mui.Signal[bool]
+	metrics    metricsWindow
+	saved      OverlayLayout
+	// restAt is what of the button rests, if anything, and restOpacity
+	// the floating button's opacity; opacity is its opacity now.
 	restAt      restKind
 	restOpacity float32
+	opacity     float32
 }
 
 // toast is a short note across the top of the stream: a title, and the
@@ -136,8 +148,13 @@ func (t tween) rect(now time.Time) mui.Rect {
 // begin sets the overlay up for a new stream from the layout kept: shown,
 // whatever it was, and the menu closed.
 func (o *overlay) begin(l OverlayLayout, now time.Time, vw, vh float32) {
-	*o = overlay{vw: vw, vh: vh, nearAt: now, saved: l, metrics: o.metrics}
-	o.snapFn = o.snap
+	menu := o.menuOpen
+	*o = overlay{vw: vw, vh: vh, nearAt: now, saved: l, metrics: o.metrics, menuOpen: menu, fold: o.fold + 1, opacity: 1}
+	if o.menuOpen == nil {
+		o.menuOpen = mui.NewSignal(false)
+	} else {
+		o.menuOpen.Set(false)
+	}
 	o.metrics.begin(l, vw, vh)
 	o.btnAt = Placement{AnchorX: AnchorStart, AnchorY: AnchorCenter, OffsetX: 24}
 	switch {
@@ -291,54 +308,10 @@ func near(r mui.Rect, x, y, d float32) bool {
 	return inside(mui.Rect{X: r.X - d, Y: r.Y - d, W: r.W + 2*d, H: r.H + 2*d}, x, y)
 }
 
-// overlayView draws the overlay over the stream in well: the metrics
-// window, the button or its tab, and the menu. While hidden it draws
-// nothing but the toast saying so, and the stream gets every press.
-func (a *App) overlayView(c *mui.Context, well mui.Element, tel Telemetry) {
-	o := &a.ovl
-	now := c.Now()
-	o.vw, o.vh = c.Size()
-	a.overlayShortcuts(c)
-	a.watchCursorLock()
-	a.watchSystemKeys()
-	if o.hidden {
-		a.toastView(c, now)
-		a.noteMenu(false)
-		a.noteOverlay(now.Before(o.toast.at.Add(toastIn+toastHold+toastOut)), nil)
-		return
-	}
-	o.restAt = restNone
-	x, y, over := well.PointerPosition()
-	if over && (x != o.px || y != o.py || !o.pointerOver) {
-		if near(o.bubbleRect(), x, y, idleReach) {
-			o.nearAt = now
-		}
-	}
-	o.px, o.py, o.pointerOver = x, y, over
-	mui.Box(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough().Children(func() {
-		if o.metrics.shown {
-			a.metricsView(c, tel, now)
-		}
-		btn := a.overlayButton(c, now)
-		a.streamMenu(c, tel, btn)
-	})
-	a.noteMenu(o.menuOpen)
-	a.toastView(c, now)
-	a.noteOverlay(true, a.rest(now))
-	if l := o.layout(); l != o.saved && !o.moving(now) {
-		o.saved = l
-		if err := a.backend.SaveOverlayLayout(l); err != nil {
-			a.mu.Lock()
-			a.settingsErr = err.Error()
-			a.mu.Unlock()
-		}
-	}
-}
-
 // moving reports whether the button or the window is on its way
 // somewhere, so the layout is not stored mid-move.
 func (o *overlay) moving(now time.Time) bool {
-	return o.morph.active(now) || o.metrics.dragging || o.off != (mui.Point{})
+	return o.morph.active(now) || o.metrics.dragging || o.off != (mui.Point{}) || o.gliding
 }
 
 // bubbleRect is where the round button is, or would pop out to.
@@ -350,71 +323,10 @@ func (o *overlay) bubbleRect() mui.Rect {
 	return mui.Rect{X: o.btn.X, Y: o.btn.Y, W: btnSize, H: btnSize}
 }
 
-// overlayButton draws the button: floating, docked as a tab, popping out
-// of its tab or melting into it. It returns the round button, nil while
-// only the tab shows.
-func (a *App) overlayButton(c *mui.Context, now time.Time) mui.Element {
-	o := &a.ovl
-	if o.dock == DockNone {
-		return a.bubble(c, now)
-	}
-	tab, hit, out := o.dockGeom()
-	onHit := o.pointerOver && inside(hit, o.px, o.py)
-	onOut := o.pointerOver && o.popped && inside(out, o.px, o.py)
-	switch {
-	case !onHit:
-		o.dwellAt = time.Time{}
-	case o.dwellAt.IsZero():
-		o.dwellAt = now
-	}
-	if !o.popped && !o.dwellAt.IsZero() {
-		if left := o.dwellAt.Add(dwellTime).Sub(now); left > 0 {
-			c.After(left)
-		} else {
-			o.popOut(now, a.motion(c, popOutTime), tab, out)
-		}
-	}
-	if o.menuOpen && !o.popped {
-		o.popOut(now, a.motion(c, popOutTime), tab, out)
-	}
-	if o.popped {
-		held := onHit || onOut || o.menuOpen || o.held
-		switch {
-		case held:
-			o.leftAt = time.Time{}
-		case o.leftAt.IsZero():
-			o.leftAt = now
-		}
-		if !o.leftAt.IsZero() {
-			if left := o.leftAt.Add(lingerTime).Sub(now); left > 0 {
-				c.After(left)
-			} else {
-				o.popped, o.leftAt = false, time.Time{}
-				o.morph = tween{from: out, to: tab, at: now, dur: a.motion(c, popBack)}
-			}
-		}
-	}
-
-	hitZone := mui.ButtonBase(c.Key("overlay-hit-zone")).Absolute().Left(hit.X).Top(hit.Y).Size(hit.W, hit.H).
-		Label("Show stream controls").TabStop(false)
-	if hitZone.Clicked() {
-		o.popOut(now, a.motion(c, popOutTime), tab, out)
-		o.menuOpen = true
-	}
-	var btn mui.Element
-	switch {
-	case o.morph.active(now):
-		a.morphBox(c, now)
-	case o.popped:
-		a.traceLine(c, tab)
-		btn = a.bubble(c, now)
-	default:
-		a.dockTab(c, tab)
-		if o.dwellAt.IsZero() {
-			o.restAt = restTab
-		}
-	}
-	return btn
+// bubbleShown reports whether the round button shows: floating, or
+// popped out of its dock once the pop-out moved it there.
+func (o *overlay) bubbleShown(now time.Time) bool {
+	return !o.hidden && (o.dock == DockNone || o.popped && !o.morph.active(now))
 }
 
 func (o *overlay) popOut(now time.Time, d time.Duration, tab, out mui.Rect) {
@@ -424,253 +336,6 @@ func (o *overlay) popOut(now time.Time, d time.Duration, tab, out mui.Rect) {
 	o.popped, o.leftAt = true, time.Time{}
 	o.btn = mui.Point{X: out.X, Y: out.Y}
 	o.morph = tween{from: tab, to: out, at: now, dur: d}
-}
-
-// motion is d, or nothing while the desktop asks for less motion.
-func (a *App) motion(c *mui.Context, d time.Duration) time.Duration {
-	if c.Preferences().ReduceMotion {
-		return 0
-	}
-	return d
-}
-
-// bubble is the round button, which the pointer drags anywhere in the
-// view and throws into an edge to dock it.
-func (a *App) bubble(c *mui.Context, now time.Time) mui.Element {
-	o := &a.ovl
-	b := mui.ButtonBase(c.Key("overlay-button")).Label("Stream controls").Description(a.keyLabel(HotkeyStreamMenu)).
-		Expanded(o.menuOpen).Cursor(mui.CursorPointer)
-	dragging := b.Dragging()
-	pressed := b.Pressed() || dragging
-	if !pressed {
-		o.menuWasOpen = o.menuOpen
-	}
-	inset := float32(btnInset)
-	if o.dock != DockNone {
-		inset = popGap
-		if !pressed && o.off == (mui.Point{}) {
-			_, _, out := o.dockGeom()
-			o.btn = mui.Point{X: out.X, Y: out.Y}
-		}
-	} else if !pressed && o.off == (mui.Point{}) {
-		o.btn = o.floatAt()
-	}
-	// The button sits at btn, where AttachTo sees it, and drags by off.
-	bounds := mui.Rect{X: inset - o.btn.X, Y: inset - o.btn.Y, W: max(o.vw-2*inset-btnSize, 0), H: max(o.vh-2*inset-btnSize, 0)}
-	anim := mui.Animation{}
-	if o.fold {
-		anim, o.fold = mui.Animation{Duration: time.Nanosecond}, false
-	}
-	size, radius, mark := float32(btnSize), float32(12), [2]float32{13, 20}
-	if dragging {
-		size, radius, mark = btnDragSize, 13, [2]float32{14, 22}
-		b.Margin(-2, 0, 0, -2)
-	}
-	b.Absolute().Left(o.btn.X).Top(o.btn.Y).Size(size, size).Radius(radius).AlignItems(mui.Center).Justify(mui.Center)
-	b.Draggable(&o.off, mui.DraggableOptions{Bounds: &bounds, Rigid: true, Snap: o.snapFn, Animation: anim})
-
-	hover := b.Hovered() || b.Focused()
-	o.held = pressed || b.Focused()
-	dim := !hover && !dragging && !o.menuOpen && o.dock == DockNone
-	idleFor := now.Sub(o.nearAt) - idleTime
-	switch {
-	case dragging:
-		b.Background(theme.HUDGlass).Border(1, theme.RoleText.Alpha(0.22)).Shadow(0, 20, 48, 0, mui.RGBA(0, 0, 0, 0.60))
-	case hover || o.menuOpen || o.popped:
-		b.Background(theme.HUDGlass).Border(1, theme.HUDEdgeLit).Shadow(0, 16, 40, 0, theme.FloatShadow)
-	default:
-		b.Background(theme.HUDGlassIdle).Border(1, theme.HUDEdge).Shadow(0, 10, 28, 0, mui.RGBA(0, 0, 0, 0.45))
-	}
-	if dim {
-		opacity := float32(1)
-		if idleFor < 0 {
-			c.After(-idleFor)
-		} else {
-			k := min(float32(idleFor)/float32(a.motion(c, dimTime)+1), 1)
-			if k < 1 {
-				c.AnimationFrame()
-			}
-			opacity = 1 - 0.65*k
-			b.Opacity(opacity)
-		}
-		if !pressed && o.off == (mui.Point{}) && !o.released && !b.Transitioning() {
-			o.restAt, o.restOpacity = restButton, opacity
-		}
-	}
-	b.Children(func() {
-		m := mui.Image(c, theme.Mark).Size(mark[0], mark[1])
-		if !hover && !dragging && !o.menuOpen {
-			m.Opacity(0.72)
-		}
-	})
-	if o.released {
-		a.release(b, now, a.motion(c, meltTime))
-	}
-	if !pressed && !b.Transitioning() && o.off != (mui.Point{}) {
-		o.btn = mui.Point{X: o.btn.X + o.off.X, Y: o.btn.Y + o.off.Y}
-		o.off, o.fold = mui.Point{}, true
-		if o.dock == DockNone {
-			bb := btnBounds(o.vw, o.vh)
-			o.btnAt = placementAt(clampPoint(o.btn, bb), btnSize, btnSize, o.vw, o.vh, bb, btnInset)
-		}
-		c.Invalidate()
-	}
-	if dragging {
-		a.dockTarget(c, b)
-	} else {
-		o.target = DockNone
-	}
-	if b.Clicked() {
-		o.menuOpen = !o.menuWasOpen
-	}
-	a.buttonTip(c, b, now)
-	return b
-}
-
-// release docks the button where snap said, melting it into the edge, or
-// leaves it floating.
-func (a *App) release(b mui.Element, now time.Time, melt time.Duration) {
-	o := &a.ovl
-	o.released = false
-	at := b.DragOffset()
-	from := mui.Rect{X: o.btn.X + at.X, Y: o.btn.Y + at.Y, W: btnSize, H: btnSize}
-	if o.releaseDock == DockNone {
-		o.dock, o.popped = DockNone, false
-		return
-	}
-	o.dock, o.dockFrac, o.popped = o.releaseDock, o.releaseFrac, false
-	o.off = mui.Point{}
-	tab, _, _ := o.dockGeom()
-	o.morph = tween{from: from, to: tab, at: now, dur: melt}
-	o.menuOpen = false
-}
-
-// morphBox draws the button on its way between bubble and tab.
-func (a *App) morphBox(c *mui.Context, now time.Time) {
-	o := &a.ovl
-	r := o.morph.rect(now)
-	if left := o.morph.at.Add(o.morph.dur).Sub(now); left > 0 {
-		c.After(left)
-		c.AnimationFrame()
-	}
-	mui.Box(c).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).Radius(min(r.W, r.H) / 4).Background(theme.HUDGlass).
-		IgnoreInput(true).AlignItems(mui.Center).Justify(mui.Center).Children(func() {
-		emberSlice(c, o.dock, r)
-	})
-}
-
-// emberSlice is the 2 x 16 ember bar the docked tab carries, across the
-// tab's short side.
-func emberSlice(c *mui.Context, e DockEdge, r mui.Rect) {
-	w, h := float32(2), float32(16)
-	if e == DockTop || e == DockBottom {
-		w, h = h, w
-	}
-	mui.Box(c).Size(min(w, r.W), min(h, r.H)).Radius(1).Background(theme.RoleAccent)
-}
-
-// dockTab is the button melted into its edge: 8 px of glass carrying the
-// ember slice, rounded on its inner corners.
-func (a *App) dockTab(c *mui.Context, tab mui.Rect) {
-	t := mui.Box(c).Absolute().Left(tab.X).Top(tab.Y).Size(tab.W, tab.H).Background(theme.HUDGlassTab).
-		Shadow(0, 4, 14, 0, mui.RGBA(0, 0, 0, 0.35)).IgnoreInput(true).AlignItems(mui.Center).Justify(mui.Center)
-	switch a.ovl.dock {
-	case DockLeft:
-		t.Radius(0, 6, 6, 0)
-	case DockRight:
-		t.Radius(6, 0, 0, 6)
-	case DockTop:
-		t.Radius(0, 0, 6, 6)
-	case DockBottom:
-		t.Radius(6, 6, 0, 0)
-	}
-	t.Children(func() { emberSlice(c, a.ovl.dock, tab) })
-}
-
-// traceLine is the 1 px ember line left on the edge behind a popped-out
-// button.
-func (a *App) traceLine(c *mui.Context, tab mui.Rect) {
-	r := tab
-	switch a.ovl.dock {
-	case DockLeft:
-		r.W = 1
-	case DockRight:
-		r.X, r.W = r.X+r.W-1, 1
-	case DockTop:
-		r.H = 1
-	case DockBottom:
-		r.Y, r.H = r.Y+r.H-1, 1
-	}
-	mui.Box(c).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).Background(theme.HUDTrace).IgnoreInput(true)
-}
-
-// dockTarget lights the edge the dragged button docks to if let go where
-// it is: an ember lip, a wash from the edge, and the tab it would melt
-// into, level with the button.
-func (a *App) dockTarget(c *mui.Context, b mui.Element) {
-	o := &a.ovl
-	at := b.DragOffset()
-	e, frac := dockCandidate(o.btn.X+at.X+btnSize/2, o.btn.Y+at.Y+btnSize/2, o.vw, o.vh, o.target)
-	o.target, o.targetFrac = e, frac
-	if e == DockNone {
-		return
-	}
-	tab, _, _ := dockRects(e, frac, o.vw, o.vh)
-	const lipLong, glow = 124, 88
-	lip, wash := tab, tab
-	angle := float32(90)
-	switch e {
-	case DockLeft, DockRight:
-		lip.Y, lip.W, lip.H = tab.Y+tab.H/2-lipLong/2, 3, lipLong
-		wash.Y, wash.W, wash.H = lip.Y, glow, lipLong
-		if e == DockRight {
-			lip.X, wash.X, angle = o.vw-3, o.vw-glow, 270
-		}
-	default:
-		lip.X, lip.W, lip.H = tab.X+tab.W/2-lipLong/2, lipLong, 3
-		wash.X, wash.W, wash.H, angle = lip.X, lipLong, glow, 180
-		if e == DockBottom {
-			lip.Y, wash.Y, angle = o.vh-3, o.vh-glow, 0
-		}
-	}
-	mui.Box(c).Absolute().Left(wash.X).Top(wash.Y).Size(wash.W, wash.H).IgnoreInput(true).
-		Draw(func(p *mui.Painter, r mui.Rect) {
-			p.FillGradient(r, mui.LinearGradient{From: theme.HUDDockGlow, To: theme.HUDDockGlow.Alpha(0), Angle: angle}, 0)
-		})
-	mui.Box(c).Absolute().Left(lip.X).Top(lip.Y).Size(lip.W, lip.H).Radius(2).Background(theme.RoleAccent).IgnoreInput(true)
-	mui.Box(c).Absolute().Left(tab.X).Top(tab.Y).Size(tab.W, tab.H).Radius(3).Background(theme.RoleAccent.Alpha(0.38)).
-		IgnoreInput(true).Label("Dock target")
-}
-
-// buttonTip names the button and its key: on hover, at once on keyboard
-// focus, and for a while on the first stream ever.
-func (a *App) buttonTip(c *mui.Context, b mui.Element, now time.Time) {
-	o := &a.ovl
-	body := func(tip mui.Element) {
-		at, self := mui.AnchorEnd, mui.AnchorStart
-		if o.menuOpensLeft() {
-			at, self = mui.AnchorStart, mui.AnchorEnd
-		}
-		tip.AttachTo(b, at, self).Margin(0, theme.Space2, 0, theme.Space2).Padding(theme.Space1+1, theme.Space2+2).
-			Radius(theme.RadiusSm).Background(theme.RoleRaised).Border(1, theme.RoleBorderStrong).
-			Shadow(0, 16, 40, 0, theme.FloatShadow).IgnoreInput(true).Children(func() {
-			mui.Row(c).AlignItems(mui.Center).Gap(theme.Space2).Children(func() {
-				mui.Text(c, "Stream controls").Font(theme.FontUI).FontSize(theme.TextCaption + 1).TextColor(theme.RoleText).SingleLine()
-				if k := a.keyLabel(HotkeyStreamMenu); k != "" {
-					badge(c, k)
-				}
-			})
-		})
-	}
-	if o.menuOpen || b.Dragging() {
-		return
-	}
-	if now.Before(o.tipUntil) {
-		c.After(o.tipUntil.Sub(now))
-		mui.Overlay(c, func() { body(mui.Box(c.Key("overlay-first-tip"))) })
-		return
-	}
-	mui.TooltipBase(c, b, body)
 }
 
 // menuOpensLeft reports whether the menu and the tip open towards the
@@ -685,58 +350,595 @@ func (o *overlay) menuOpensLeft() bool {
 	return false
 }
 
+// ovlTracks has the binding running it follow the overlay, and returns it.
+func (a *App) ovlTracks() *overlay {
+	a.ovlRev.Get()
+	return &a.ovl
+}
+
+// ovlNow is the overlay's window's time.
+func (a *App) ovlNow() time.Time {
+	if a.ovlC != nil {
+		return a.ovlC.Now()
+	}
+	return time.Now()
+}
+
+// motion is d, or nothing while the desktop asks for less motion.
+func (a *App) motion(d time.Duration) time.Duration {
+	if a.ovlC != nil && a.ovlC.Preferences().ReduceMotion {
+		return 0
+	}
+	return d
+}
+
+// ovlStep moves the overlay on to now, as the old frame did: the dock's
+// dwell and linger, where the button rests and how dim, the layout kept,
+// and what the client hears of it; then it has the view read it again
+// and wakes again when something of it is due. Handlers, timers and Watch
+// applies only.
+func (a *App) ovlStep() {
+	c := a.ovlC
+	if c == nil || !a.ovlLive {
+		return
+	}
+	o := &a.ovl
+	now := c.Now()
+	sz := c.Size().Peek()
+	o.vw, o.vh = sz.Width, sz.Height
+	next := time.Duration(-1)
+	wake := func(d time.Duration) {
+		if d > 0 && (next < 0 || d < next) {
+			next = d
+		}
+	}
+	defer func() {
+		a.ovlSchedule(next)
+		a.ovlRev.Set(a.ovlRev.Peek() + 1)
+	}()
+	a.toastWake(now, wake)
+	if o.hidden {
+		a.noteMenu(false)
+		a.noteOverlay(!o.toast.at.IsZero() && now.Before(o.toast.at.Add(toastIn+toastHold+toastOut)), nil)
+		return
+	}
+	menu := o.menuOpen.Peek()
+	o.restAt = restNone
+	if o.dock != DockNone {
+		tab, hit, out := o.dockGeom()
+		onHit := o.pointerOver && inside(hit, o.px, o.py)
+		onOut := o.pointerOver && o.popped && inside(out, o.px, o.py)
+		switch {
+		case !onHit:
+			o.dwellAt = time.Time{}
+		case o.dwellAt.IsZero():
+			o.dwellAt = now
+		}
+		if !o.popped && !o.dwellAt.IsZero() {
+			if left := o.dwellAt.Add(dwellTime).Sub(now); left > 0 {
+				wake(left)
+			} else {
+				o.popOut(now, a.motion(popOutTime), tab, out)
+			}
+		}
+		if menu && !o.popped {
+			o.popOut(now, a.motion(popOutTime), tab, out)
+		}
+		if o.popped {
+			held := onHit || onOut || menu || o.pressed || o.focused || o.dragging
+			switch {
+			case held:
+				o.leftAt = time.Time{}
+			case o.leftAt.IsZero():
+				o.leftAt = now
+			}
+			if !o.leftAt.IsZero() {
+				if left := o.leftAt.Add(lingerTime).Sub(now); left > 0 {
+					wake(left)
+				} else {
+					o.popped, o.leftAt = false, time.Time{}
+					o.morph = tween{from: out, to: tab, at: now, dur: a.motion(popBack)}
+				}
+			}
+		}
+		if !o.popped && !o.morph.active(now) && o.dwellAt.IsZero() {
+			o.restAt = restTab
+		}
+	}
+	if o.morph.active(now) {
+		wake(min(animFrame, o.morph.at.Add(o.morph.dur).Sub(now)))
+	}
+	o.opacity = 1
+	if o.bubbleShown(now) {
+		held := o.pressed || o.dragging || o.gliding || o.off != (mui.Point{})
+		inset := float32(btnInset)
+		if o.dock != DockNone {
+			inset = popGap
+			if !held {
+				_, _, out := o.dockGeom()
+				o.btn = mui.Point{X: out.X, Y: out.Y}
+			}
+		} else if !held {
+			o.btn = o.floatAt()
+		}
+		o.bounds = mui.Rect{X: inset - o.btn.X, Y: inset - o.btn.Y, W: max(o.vw-2*inset-btnSize, 0), H: max(o.vh-2*inset-btnSize, 0)}
+		if !o.hover && !o.focused && !o.dragging && !menu && o.dock == DockNone {
+			if idleFor := now.Sub(o.nearAt) - idleTime; idleFor < 0 {
+				wake(-idleFor)
+			} else {
+				k := min(float32(idleFor)/float32(a.motion(dimTime)+1), 1)
+				if k < 1 {
+					wake(animFrame)
+				}
+				o.opacity = 1 - 0.65*k
+			}
+			if !held && !o.released {
+				o.restAt, o.restOpacity = restButton, o.opacity
+			}
+		}
+		if now.Before(o.tipUntil) {
+			wake(o.tipUntil.Sub(now))
+		}
+	}
+	a.noteMenu(menu)
+	a.noteOverlay(true, a.rest(now))
+	if l := o.layout(); l != o.saved && !o.moving(now) {
+		o.saved = l
+		if err := a.backend.SaveOverlayLayout(l); err != nil {
+			a.mu.Lock()
+			a.settingsErr = err.Error()
+			a.mu.Unlock()
+		}
+	}
+}
+
+// ovlSchedule wakes ovlStep after d, the one wake the overlay waits for;
+// d below 0 waits for none.
+func (a *App) ovlSchedule(d time.Duration) {
+	if a.ovlCancel != nil {
+		a.ovlCancel()
+		a.ovlCancel = nil
+	}
+	if d >= 0 && a.ovlC != nil {
+		a.ovlCancel = a.ovlC.After(d, a.ovlStep)
+	}
+}
+
+// toastWake has the overlay wake while the toast fades and as it goes.
+func (a *App) toastWake(now time.Time, wake func(time.Duration)) {
+	t := a.ovl.toast
+	end := toastIn + toastHold + toastOut
+	el := now.Sub(t.at)
+	if t.at.IsZero() || el >= end {
+		return
+	}
+	switch {
+	case el < toastIn:
+		wake(min(animFrame, toastIn-el))
+	case el < toastIn+toastHold:
+		wake(toastIn + toastHold - el)
+	default:
+		wake(min(animFrame, end-el))
+	}
+}
+
+// overlayView draws the overlay over the stream in well: the metrics
+// window, the button or its tab, and the menu. While hidden it draws
+// nothing but the toast saying so, and the stream gets every press.
+func (a *App) overlayView(well mui.Element) {
+	c := mui.Current()
+	o := &a.ovl
+	a.ovlC = c
+	mui.OnCleanup(func() {
+		if a.ovlC == c {
+			a.ovlSchedule(-1)
+			a.ovlC = nil
+		}
+	})
+	a.overlayShortcuts()
+	well.OnPointerMove(func(x, y float32) {
+		if x != o.px || y != o.py || !o.pointerOver {
+			if near(o.bubbleRect(), x, y, idleReach) {
+				o.nearAt = c.Now()
+			}
+		}
+		o.px, o.py, o.pointerOver = x, y, true
+		a.ovlStep()
+	})
+	well.OnHover(func(in bool) {
+		o.pointerOver = in
+		a.ovlStep()
+	})
+	var cancel func()
+	var poll func()
+	poll = func() {
+		if a.pollHooks() {
+			a.ovlStep()
+		}
+		cancel = c.After(hookPoll, poll)
+	}
+	cancel = c.After(hookPoll, poll)
+	mui.OnCleanup(func() { cancel() })
+	mui.Watch(func() mui.Size { return c.Size().Get() }, func(_, _ mui.Size) { a.ovlStep() })
+	mui.Watch(a.rev.Get, func(_, _ uint64) {
+		a.pollHooks()
+		a.ovlStep()
+	})
+	mui.Watch(o.menuOpen.Get, func(_, _ bool) { a.ovlStep() })
+
+	shownNow := func(fn func(o *overlay, now time.Time) bool) func() bool {
+		return func() bool { o := a.ovlTracks(); return !o.hidden && fn(o, c.Now()) }
+	}
+	mui.Box().PassThrough(true).Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0)).Children(func() {
+		mui.Show(shownNow(func(o *overlay, _ time.Time) bool { return o.metrics.shown }), func() { a.metricsView() })
+		mui.Show(shownNow(func(o *overlay, _ time.Time) bool { return o.dock != DockNone }), a.hitZone)
+		mui.Show(shownNow(func(o *overlay, now time.Time) bool { return o.dock != DockNone && !o.popped && !o.morph.active(now) }), a.dockTab)
+		mui.Show(shownNow(func(o *overlay, now time.Time) bool { return o.dock != DockNone && o.popped && !o.morph.active(now) }), a.traceLine)
+		mui.Show(shownNow(func(o *overlay, now time.Time) bool { return o.morph.active(now) }), a.morphBox)
+		mui.Show(shownNow(func(o *overlay, _ time.Time) bool { return o.dragging && o.target != DockNone }), a.dockTarget)
+		mui.DynamicOn(func() uint64 {
+			if o := a.ovlTracks(); o.bubbleShown(c.Now()) {
+				return o.fold
+			}
+			return 0
+		}, func(fold uint64) {
+			if fold != 0 {
+				a.bubble()
+			}
+		})
+		mui.Show(func() bool { return a.ovlTracks().bubbleShown(c.Now()) }, a.streamMenu)
+	})
+	a.toastView()
+	a.ovlStep()
+}
+
+// hitZone takes a press on the docked tab, which pops the button out with
+// its menu open.
+func (a *App) hitZone() {
+	hz := mui.ButtonBase().Label("Show stream controls").TabStop(false).Style(style.Position(style.Absolute),
+		style.Dynamic(func() style.Attr {
+			_, hit, _ := a.ovlTracks().dockGeom()
+			return style.Of(style.Left(hit.X), style.Top(hit.Y), style.Width(hit.W), style.Height(hit.H))
+		}))
+	hz.OnClick(func() {
+		o := &a.ovl
+		tab, _, out := o.dockGeom()
+		o.popOut(a.ovlNow(), a.motion(popOutTime), tab, out)
+		o.menuOpen.Set(true)
+		a.ovlStep()
+	})
+}
+
+// bubble is the round button, which the pointer drags anywhere in the
+// view and throws into an edge to dock it.
+func (a *App) bubble() {
+	o := &a.ovl
+	c := a.ovlC
+	offset := mui.NewSignal(mui.Point{})
+	dragging := mui.NewSignal(false)
+	shown := mui.NewSignal(mui.Point{})
+	lit := func() bool { o := a.ovlTracks(); return o.hover || o.focused || o.menuOpen.Get() || o.popped }
+	b := mui.ButtonBase().Label("Stream controls").Description(func() string { return a.keyLabel(HotkeyStreamMenu) }).
+		Expanded(o.menuOpen).Style(style.Position(style.Absolute), style.Align(style.Center), style.Justify(style.Center),
+		style.Cursor(style.CursorPointer), style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			o := a.ovlTracks()
+			size, radius, margin := float32(btnSize), float32(12), float32(0)
+			look := style.Of(style.Background(theme.HUDGlassIdle), style.BorderColor(theme.HUDEdge),
+				style.Shadow(style.BoxShadow{Y: 10, Blur: 28, Color: style.RGBA(0, 0, 0, 0.45)}))
+			switch {
+			case o.dragging:
+				size, radius, margin = btnDragSize, 13, -2
+				look = style.Of(style.Background(theme.HUDGlass), style.BorderColor(theme.RoleText.Alpha(0.22)),
+					style.Shadow(style.BoxShadow{Y: 20, Blur: 48, Color: style.RGBA(0, 0, 0, 0.60)}))
+			case lit():
+				look = style.Of(style.Background(theme.HUDGlass), style.BorderColor(theme.HUDEdgeLit),
+					style.Shadow(style.BoxShadow{Y: 16, Blur: 40, Color: theme.FloatShadow}))
+			}
+			return style.Of(style.Left(o.btn.X), style.Top(o.btn.Y), style.Width(size), style.Height(size), style.Radius(radius),
+				style.Margin(margin, 0, 0, margin), style.Opacity(o.opacity), look)
+		}))
+	b.Draggable(offset, mui.DraggableOptions{Bounds: &o.bounds, Rigid: true, Snap: o.snap, Dragging: dragging, Shown: shown,
+		OnDragEnd: func(mui.Point) { a.release(c.Now()) },
+		OnSettle: func(at mui.Point) {
+			o.gliding = false
+			if at != (mui.Point{}) && o.dock == DockNone {
+				o.btn = mui.Point{X: o.btn.X + at.X, Y: o.btn.Y + at.Y}
+				bb := btnBounds(o.vw, o.vh)
+				o.btnAt = placementAt(clampPoint(o.btn, bb), btnSize, btnSize, o.vw, o.vh, bb, btnInset)
+				o.fold++
+			}
+			o.off = mui.Point{}
+			a.ovlStep()
+		}})
+	b.OnHover(func(in bool) { o.hover = in; a.ovlStep() })
+	b.OnFocus(func(on bool) { o.focused = on; a.ovlStep() })
+	b.OnPress(func(down bool) { o.pressed = down; a.ovlStep() })
+	b.OnClick(func() {
+		o.menuOpen.Set(!o.menuOpen.Peek())
+		a.ovlStep()
+	})
+	mui.Watch(dragging.Get, func(on, was bool) {
+		if on == was {
+			return
+		}
+		o.dragging = on
+		if !on {
+			o.target = DockNone
+		}
+		a.ovlStep()
+	})
+	mui.Watch(shown.Get, func(p, was mui.Point) {
+		if p == was {
+			return
+		}
+		o.off = p
+		if o.dragging {
+			o.target, o.targetFrac = dockCandidate(o.btn.X+p.X+btnSize/2, o.btn.Y+p.Y+btnSize/2, o.vw, o.vh, o.target)
+		}
+		a.ovlStep()
+	})
+	b.Children(func() {
+		mui.Image(theme.Mark).Style(style.Dynamic(func() style.Attr {
+			o := a.ovlTracks()
+			w, h, op := float32(13), float32(20), float32(1)
+			if o.dragging {
+				w, h = 14, 22
+			}
+			if !o.hover && !o.focused && !o.dragging && !o.menuOpen.Get() {
+				op = markIdleOpacity
+			}
+			return style.Of(style.Width(w), style.Height(h), style.Opacity(op))
+		}))
+	})
+	a.buttonTip(b)
+}
+
+// release docks the button where snap said, melting it into the edge, or
+// leaves it floating to glide to rest.
+func (a *App) release(now time.Time) {
+	o := &a.ovl
+	if !o.released {
+		return
+	}
+	o.released = false
+	from := mui.Rect{X: o.btn.X + o.off.X, Y: o.btn.Y + o.off.Y, W: btnSize, H: btnSize}
+	if o.releaseDock == DockNone {
+		o.dock, o.popped, o.gliding = DockNone, false, true
+		a.ovlStep()
+		return
+	}
+	o.dock, o.dockFrac, o.popped = o.releaseDock, o.releaseFrac, false
+	o.off, o.gliding = mui.Point{}, false
+	tab, _, _ := o.dockGeom()
+	o.morph = tween{from: from, to: tab, at: now, dur: a.motion(meltTime)}
+	o.menuOpen.Set(false)
+	a.ovlStep()
+}
+
+// morphBox draws the button on its way between bubble and tab.
+func (a *App) morphBox() {
+	c := a.ovlC
+	r := func() mui.Rect { return a.ovlTracks().morph.rect(c.Now()) }
+	mui.Box().IgnoreInput(true).Style(style.Position(style.Absolute), style.Background(theme.HUDGlass), style.Align(style.Center),
+		style.Justify(style.Center), style.Dynamic(func() style.Attr {
+			m := r()
+			return style.Of(style.Left(m.X), style.Top(m.Y), style.Width(m.W), style.Height(m.H), style.Radius(min(m.W, m.H)/4))
+		})).Children(func() { emberSlice(r) })
+}
+
+// emberSlice is the 2 x 16 ember bar the docked tab carries, across the
+// tab's short side.
+func emberSlice(r func() mui.Rect) {
+	mui.Box().Style(style.Radius(1), style.Background(theme.RoleAccent), style.Dynamic(func() style.Attr {
+		w, h := float32(2), float32(16)
+		box := r()
+		if box.W > box.H {
+			w, h = h, w
+		}
+		return style.Of(style.Width(min(w, box.W)), style.Height(min(h, box.H)))
+	}))
+}
+
+// dockTab is the button melted into its edge: 8 px of glass carrying the
+// ember slice, rounded on its inner corners.
+func (a *App) dockTab() {
+	tab := func() mui.Rect { t, _, _ := a.ovlTracks().dockGeom(); return t }
+	mui.Box().IgnoreInput(true).Style(style.Position(style.Absolute), style.Background(theme.HUDGlassTab),
+		style.Shadow(style.BoxShadow{Y: 4, Blur: 14, Color: style.RGBA(0, 0, 0, 0.35)}), style.Align(style.Center), style.Justify(style.Center),
+		style.Dynamic(func() style.Attr {
+			t := tab()
+			var radius style.Attr
+			switch a.ovlTracks().dock {
+			case DockLeft:
+				radius = style.Radius(0, 6, 6, 0)
+			case DockRight:
+				radius = style.Radius(6, 0, 0, 6)
+			case DockTop:
+				radius = style.Radius(0, 0, 6, 6)
+			default:
+				radius = style.Radius(6, 6, 0, 0)
+			}
+			return style.Of(style.Left(t.X), style.Top(t.Y), style.Width(t.W), style.Height(t.H), radius)
+		})).Children(func() { emberSlice(tab) })
+}
+
+// traceLine is the 1 px ember line left on the edge behind a popped-out
+// button.
+func (a *App) traceLine() {
+	mui.Box().IgnoreInput(true).Style(style.Position(style.Absolute), style.Background(theme.HUDTrace), style.Dynamic(func() style.Attr {
+		o := a.ovlTracks()
+		r, _, _ := o.dockGeom()
+		switch o.dock {
+		case DockLeft:
+			r.W = 1
+		case DockRight:
+			r.X, r.W = r.X+r.W-1, 1
+		case DockTop:
+			r.H = 1
+		case DockBottom:
+			r.Y, r.H = r.Y+r.H-1, 1
+		}
+		return style.Of(style.Left(r.X), style.Top(r.Y), style.Width(r.W), style.Height(r.H))
+	}))
+}
+
+// targetGeom is where the dock target draws: the ember lip on the edge,
+// the wash from it, and the tab the button would melt into, level with
+// the button, with the wash's angle.
+func (o *overlay) targetGeom() (lip, wash, tab mui.Rect, angle float32) {
+	const lipLong, glow = 124, 88
+	tab, _, _ = dockRects(o.target, o.targetFrac, o.vw, o.vh)
+	lip, wash = tab, tab
+	angle = 90
+	switch o.target {
+	case DockLeft, DockRight:
+		lip.Y, lip.W, lip.H = tab.Y+tab.H/2-lipLong/2, 3, lipLong
+		wash.Y, wash.W, wash.H = lip.Y, glow, lipLong
+		if o.target == DockRight {
+			lip.X, wash.X, angle = o.vw-3, o.vw-glow, 270
+		}
+	default:
+		lip.X, lip.W, lip.H = tab.X+tab.W/2-lipLong/2, lipLong, 3
+		wash.X, wash.W, wash.H, angle = lip.X, lipLong, glow, 180
+		if o.target == DockBottom {
+			lip.Y, wash.Y, angle = o.vh-3, o.vh-glow, 0
+		}
+	}
+	return lip, wash, tab, angle
+}
+
+// rectStyle places an absolute box on the rect r picks of the overlay.
+func (a *App) rectStyle(r func(o *overlay) mui.Rect) style.Attr {
+	return style.Of(style.Position(style.Absolute), style.Dynamic(func() style.Attr {
+		b := r(a.ovlTracks())
+		return style.Of(style.Left(b.X), style.Top(b.Y), style.Width(b.W), style.Height(b.H))
+	}))
+}
+
+// dockTarget lights the edge the dragged button docks to if let go where
+// it is: an ember lip, a wash from the edge, and the tab it would melt
+// into, level with the button.
+func (a *App) dockTarget() {
+	wash := mui.Box().IgnoreInput(true).Style(a.rectStyle(func(o *overlay) mui.Rect { _, w, _, _ := o.targetGeom(); return w }))
+	wash.Draw(func(p *mui.Painter, r mui.Rect) {
+		_, _, _, angle := a.ovl.targetGeom()
+		p.FillGradient(r, mui.LinearGradient{From: theme.HUDDockGlow, To: theme.HUDDockGlow.Alpha(0), Angle: angle}, 0)
+	})
+	repaintOn(wash, func() { a.ovlTracks() })
+	mui.Box().IgnoreInput(true).Style(style.Radius(2), style.Background(theme.RoleAccent),
+		a.rectStyle(func(o *overlay) mui.Rect { l, _, _, _ := o.targetGeom(); return l }))
+	mui.Box().IgnoreInput(true).Label("Dock target").Style(style.Radius(3), style.Background(theme.RoleAccent.Alpha(0.38)),
+		a.rectStyle(func(o *overlay) mui.Rect { _, _, t, _ := o.targetGeom(); return t }))
+}
+
+// tipBody is the tip naming the button and its key.
+func (a *App) tipBody() {
+	mui.Row().Style(style.Align(style.Center), style.Gap(theme.Space2)).Children(func() {
+		mui.Text("Stream controls").Style(style.Font(theme.FontUI), style.FontSize(theme.TextCaption+1), style.TextColor(theme.RoleText),
+			style.SingleLine(true))
+		k := func() string { return a.keyLabel(HotkeyStreamMenu) }
+		mui.Show(func() bool { return k() != "" }, func() { badge(k) })
+	})
+}
+
+// tipLook is the tip's panel.
+func tipLook() style.Attr {
+	return style.Of(style.Padding(theme.Space1+1, theme.Space2+2), style.Radius(theme.RadiusSm), style.Background(theme.RoleRaised),
+		style.BorderWidth(1), style.BorderColor(theme.RoleBorderStrong), style.Shadow(style.BoxShadow{Y: 16, Blur: 40, Color: theme.FloatShadow}))
+}
+
+// buttonTip names the button and its key: on hover, at once on keyboard
+// focus, and for a while on the first stream ever.
+func (a *App) buttonTip(b mui.Element) {
+	c := a.ovlC
+	quiet := func() bool { o := a.ovlTracks(); return o.menuOpen.Get() || o.dragging }
+	mui.TooltipBase(b, func() string {
+		if quiet() {
+			return ""
+		}
+		return "Stream controls"
+	}, func(tip mui.Element) {
+		tip.Style(tipLook()).IgnoreInput(true).Children(a.tipBody)
+	})
+	mui.Show(func() bool { return !quiet() && c.Now().Before(a.ovlTracks().tipUntil) }, func() {
+		mui.DynamicOn(func() bool { return a.ovlTracks().menuOpensLeft() }, func(left bool) {
+			side := mui.SideRight
+			if left {
+				side = mui.SideLeft
+			}
+			mui.AttachTo(b, mui.Placement{Side: side, Offset: theme.Space2}, func(panel mui.Element) {
+				panel.Style(tipLook()).IgnoreInput(true).Children(a.tipBody)
+			})
+		})
+	})
+}
+
 // badge is a shortcut's keys in a hairline box.
-func badge(c *mui.Context, keys string) mui.Element {
-	return mui.Row(c).Height(18).PaddingX(5).AlignItems(mui.Center).Radius(3).Border(1, theme.RoleBorder).Children(func() {
-		mui.Text(c, keys).Font(theme.FontMono).FontSize(theme.TextMini).TextColor(theme.RoleText3).SingleLine()
+func badge[V mui.StringValue](keys V) mui.Element {
+	return mui.Row().Style(style.Height(18), style.PaddingX(5), style.Align(style.Center), style.Radius(3), style.BorderWidth(1),
+		style.BorderColor(theme.RoleBorder)).Children(func() {
+		mui.Text(keys).Style(style.Font(theme.FontMono), style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3), style.SingleLine(true))
 	})
 }
 
 // toastView shows the toast, if one is due, for a moment. It never takes
 // the pointer.
-func (a *App) toastView(c *mui.Context, now time.Time) {
-	o := &a.ovl
-	t := now.Sub(o.toast.at)
-	end := toastIn + toastHold + toastOut
-	if o.toast.at.IsZero() || t >= end {
-		return
+func (a *App) toastView() {
+	c := a.ovlC
+	t := func() toast { return a.ovlTracks().toast }
+	due := func() bool {
+		tt := t()
+		return !tt.at.IsZero() && c.Now().Sub(tt.at) < toastIn+toastHold+toastOut
 	}
-	c.After(end - t)
-	opacity := float32(1)
-	switch {
-	case t < toastIn:
-		opacity = float32(t) / float32(toastIn)
-		c.AnimationFrame()
-	case t > toastIn+toastHold:
-		opacity = 1 - float32(t-toastIn-toastHold)/float32(toastOut)
-		c.AnimationFrame()
-	}
-	if c.Preferences().ReduceMotion {
-		opacity = 1
-	}
-	note := func(s string) {
-		if s != "" {
-			mui.Text(c, s).Font(theme.FontUI).FontSize(theme.TextCaption + 1).TextColor(theme.RoleText3).SingleLine()
+	mui.Show(due, func() {
+		opacity := func() float32 {
+			el := c.Now().Sub(t().at)
+			switch {
+			case c.Preferences().ReduceMotion:
+				return 1
+			case el < toastIn:
+				return float32(el) / float32(toastIn)
+			case el > toastIn+toastHold:
+				return max(1-float32(el-toastIn-toastHold)/float32(toastOut), 0)
+			}
+			return 1
 		}
-	}
-	mui.Row(c).Absolute().Left(0).Right(0).Top(26).Justify(mui.Center).IgnoreInput(true).Children(func() {
-		mui.Row(c).Height(36).Padding(0, 14).Gap(9).AlignItems(mui.Center).Radius(theme.RadiusPill).
-			Background(theme.HUDGlass).Border(1, theme.HUDEdge).Shadow(0, 16, 40, 0, theme.FloatShadow).
-			Opacity(opacity).IgnoreInput(true).Children(func() {
-			mui.Image(c, theme.Mark).Size(10, 15).Opacity(0.8)
-			mui.Box(c).Size(1, 16).Background(theme.RoleText.Alpha(0.12))
-			mui.Text(c, o.toast.title).Font(theme.FontUI).FontSize(theme.TextBody).FontWeight(500).TextColor(theme.RoleText).SingleLine()
-			key := a.keyLabel(o.toast.key)
-			if o.toast.key != "" && key == "" {
-				return
-			}
-			note(o.toast.lead)
-			if key != "" {
-				mui.Row(c).Height(18).PaddingX(5).AlignItems(mui.Center).Radius(3).Border(1, theme.RoleBorderStrong).Children(func() {
-					mui.Text(c, key).Font(theme.FontMono).FontSize(theme.TextMini).TextColor(theme.RoleText2).SingleLine()
+		note := func(text func() string) {
+			mui.Show(func() bool { return text() != "" }, func() {
+				mui.Text(text).Style(style.Font(theme.FontUI), style.FontSize(theme.TextCaption+1), style.TextColor(theme.RoleText3), style.SingleLine(true))
+			})
+		}
+		key := func() string { return a.keyLabel(t().key) }
+		keyed := func() bool { return t().key == "" || key() != "" }
+		mui.Row().IgnoreInput(true).Style(style.Position(style.Absolute), style.Left(0), style.Right(0), style.Top(26), style.Justify(style.Center)).Children(func() {
+			mui.Row().IgnoreInput(true).Label(func() string { return t().title }).Style(style.Height(36), style.Padding(0, 14), style.Gap(9),
+				style.Align(style.Center), style.Radius(theme.RadiusPill), style.Background(theme.HUDGlass), style.BorderWidth(1),
+				style.BorderColor(theme.HUDEdge), style.Shadow(style.BoxShadow{Y: 16, Blur: 40, Color: theme.FloatShadow}),
+				style.Opacity(func() float32 { a.ovlTracks(); return opacity() })).Children(func() {
+				mui.Image(theme.Mark).Style(style.Width(10), style.Height(15), style.Opacity(0.8))
+				mui.Box().Style(style.Width(1), style.Height(16), style.Background(theme.RoleText.Alpha(0.12)))
+				mui.Text(func() string { return t().title }).Style(style.Font(theme.FontUI), style.FontSize(theme.TextBody), style.FontWeight(500),
+					style.TextColor(theme.RoleText), style.SingleLine(true))
+				note(func() string {
+					if !keyed() {
+						return ""
+					}
+					return t().lead
 				})
-			}
-			note(o.toast.tail)
+				mui.Show(func() bool { return key() != "" }, func() {
+					mui.Row().Style(style.Height(18), style.PaddingX(5), style.Align(style.Center), style.Radius(3), style.BorderWidth(1),
+						style.BorderColor(theme.RoleBorderStrong)).Children(func() {
+						mui.Text(key).Style(style.Font(theme.FontMono), style.FontSize(theme.TextMini), style.TextColor(theme.RoleText2), style.SingleLine(true))
+					})
+				})
+				note(func() string {
+					if !keyed() {
+						return ""
+					}
+					return t().tail
+				})
+			})
 		})
 	})
 }
@@ -749,19 +951,36 @@ func (a *App) ShowDisplayNotice(title string) {
 }
 
 func (a *App) showToast(t toast) {
-	t.at = a.frameNow
+	t.at = a.ovlNow()
 	a.ovl.toast = t
+}
+
+// chordsKey is the stream's hotkeys, as a key for what to bind again.
+func (a *App) chordsKey() string {
+	a.tracks()
+	var b strings.Builder
+	for _, h := range a.backend.Hotkeys() {
+		if !h.Global {
+			b.WriteString(string(h.Action) + "=" + h.Chord + "\x00")
+		}
+	}
+	return b.String()
 }
 
 // overlayShortcuts are the stream's hotkeys, as the user bound them,
 // which work while the overlay is hidden.
-func (a *App) overlayShortcuts(c *mui.Context) {
-	for _, h := range a.backend.Hotkeys() {
-		fn := a.streamAction(h.Action)
-		if mods, key, ok := muiChord(h.Chord); ok && fn != nil && !h.Global {
-			c.OnWindowShortcut(mods, key, fn)
+func (a *App) overlayShortcuts() {
+	mui.DynamicOn(a.chordsKey, func(string) {
+		for _, h := range a.backend.Hotkeys() {
+			fn := a.streamAction(h.Action)
+			if mods, key, ok := muiChord(h.Chord); ok && fn != nil && !h.Global {
+				mui.Shortcut(mods, key, func() {
+					fn()
+					a.ovlStep()
+				})
+			}
 		}
-	}
+	})
 }
 
 // streamAction is what a stream hotkey does, nil for a host's.
@@ -772,10 +991,10 @@ func (a *App) streamAction(action HotkeyAction) func() {
 			o := &a.ovl
 			if o.hidden {
 				o.hidden = false
-				o.menuOpen = true
+				o.menuOpen.Set(true)
 				return
 			}
-			o.menuOpen = !o.menuOpen
+			o.menuOpen.Set(!o.menuOpen.Peek())
 		}
 	case HotkeyHideButton:
 		return a.toggleHidden
@@ -837,37 +1056,53 @@ func (a *App) toggleCursorLock() {
 	a.ovl.cursorLocked, a.ovl.cursorTold = on, true
 	if on {
 		a.showToast(toast{title: "Cursor locked", lead: "press", key: HotkeyCursorLock, tail: "to release"})
-		return
+	} else {
+		a.showToast(toast{title: "Cursor released", key: HotkeyCursorLock, tail: "or click the stream to lock"})
 	}
-	a.showToast(toast{title: "Cursor released", key: HotkeyCursorLock, tail: "or click the stream to lock"})
+	a.ovlStep()
+}
+
+// pollHooks asks the client's hooks what they cannot tell: whether a game
+// locked the mouse, whether the system keys can be captured, whether the
+// window left full screen. It reports whether the overlay changed.
+func (a *App) pollHooks() bool {
+	a.watchStreamFullscreen()
+	return a.watchCursorLock() || a.watchSystemKeys()
 }
 
 // watchCursorLock says, the first time a stream's game locks the mouse,
 // how to release it.
-func (a *App) watchCursorLock() {
+func (a *App) watchCursorLock() bool {
 	if a.cursor == nil {
-		return
+		return false
 	}
 	o := &a.ovl
 	on := a.cursor.CursorLocked()
+	told := false
 	if on && !o.cursorLocked && !o.cursorTold {
-		o.cursorTold = true
+		o.cursorTold, told = true, true
 		a.showToast(toast{title: "Cursor locked", lead: "press", key: HotkeyCursorLock, tail: "to release"})
 	}
+	changed := on != o.cursorLocked
 	o.cursorLocked = on
+	return told || changed
 }
 
 // watchSystemKeys says, once for each new reason, that immersive mode
 // cannot capture the system's keys and what to do about it.
-func (a *App) watchSystemKeys() {
+func (a *App) watchSystemKeys() bool {
 	if a.sysKeys == nil {
-		return
+		return false
 	}
 	p := a.sysKeys.SystemKeysProblem()
-	if p != "" && p != a.ovl.sysKeysTold {
+	if p == a.ovl.sysKeysTold {
+		return false
+	}
+	if p != "" {
 		a.showToast(toast{title: "System keys stay on this " + machineWord(a.goos), tail: p})
 	}
 	a.ovl.sysKeysTold = p
+	return true
 }
 
 // noteMenu frees the mouse while the stream's menu is open.
@@ -882,11 +1117,12 @@ func (a *App) noteMenu(open bool) {
 func (a *App) toggleHidden() {
 	o := &a.ovl
 	o.hidden = !o.hidden
-	o.menuOpen = false
+	o.menuOpen.Set(false)
 	o.toast = toast{}
 	if o.hidden {
 		a.showToast(toast{title: "Overlay hidden", lead: "press", key: HotkeyHideButton, tail: "to show"})
 	}
+	a.ovlStep()
 }
 
 func (a *App) toggleFullscreen() {

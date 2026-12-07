@@ -8,7 +8,7 @@ import (
 
 // resize sets the tester's window to w x h and draws it.
 func resize(tt *mui.Tester, w, h int) {
-	tt.SetSize(w, h)
+	tt.Resize(float32(w), float32(h))
 	tt.Frame()
 }
 
@@ -119,7 +119,7 @@ func TestButtonFollowsLiveResize(t *testing.T) {
 		t.Fatalf("docked %v", a.ovl.dock)
 	}
 	b0 := bounds(t, tt, "Stream controls")
-	tt.Move(10, 10)
+	tt.MoveTo(mui.Point{X: 10, Y: 10})
 	tt.Frame()
 	saves := f.layoutSaves
 	for _, s := range [][2]int{{2560, 1440}, {5120, 1440}, {640, 480}, {200, 150}, {2560, 1440}, {testWidth, testHeight}} {
@@ -185,11 +185,13 @@ func TestMetricsKeepOutIsNotKept(t *testing.T) {
 		t.Fatalf("stored %+v, want 12 px from the start", p)
 	}
 	a.ovl.dock = DockRight
+	a.ovlStep()
 	tt.Frame()
 	if r := bounds(t, tt, "Metrics"); r.X != metricsInset || r.Y != y {
 		t.Fatalf("docked right: window at %+v, want 12 px off the left edge", r)
 	}
 	a.ovl.dock = DockLeft
+	a.ovlStep()
 	tt.Frame()
 	if r := bounds(t, tt, "Metrics"); r.X != metricsKeepOut {
 		t.Fatalf("docked left again: window at %+v, want 28 px off it", r)
@@ -216,12 +218,12 @@ func TestMetricsChevronNeverMoves(t *testing.T) {
 			name = "Expand metrics"
 		}
 		x, y := centre(bounds(t, tt, name))
-		tt.Move(x, y)
-		tt.Press(x, y)
+		tt.MoveTo(mui.Point{X: x, Y: y})
+		tt.Press(mui.Point{X: x, Y: y}, 0)
 		tt.Frame()
-		tt.Move(x+2, y+2)
+		tt.MoveTo(mui.Point{X: x + 2, Y: y + 2})
 		tt.Frame()
-		tt.Release(x+2, y+2)
+		tt.Release(mui.Point{X: x + 2, Y: y + 2})
 		tt.Frame()
 		if a.ovl.metrics.at != at {
 			t.Fatalf("press %d on %q stored %+v, want %+v", i, name, a.ovl.metrics.at, at)
@@ -244,7 +246,7 @@ func TestLegacyLayoutMigrates(t *testing.T) {
 	f.layout = OverlayLayout{Placed: true, ButtonX: 0.5, ButtonY: float32(testHeight-100) / testHeight,
 		Metrics: true, MetricsX: float32(testWidth-16-metricsW) / testWidth, MetricsY: 16.0 / testHeight}
 	_, tt, _ := newStreamTester(t, f)
-	tt.Move(10, 10)
+	tt.MoveTo(mui.Point{X: 10, Y: 10})
 	tt.Frame()
 	if r := bounds(t, tt, "Metrics"); r != (mui.Rect{X: testWidth - 16 - metricsW, Y: 16, W: metricsW, H: metricsH}) {
 		t.Fatalf("metrics at %+v, want top-right 16 px in", r)

@@ -64,6 +64,12 @@ type App struct {
 	ovl overlay
 	// ovlLive is set once the overlay began for the live stream.
 	ovlLive bool
+	// ovlRev counts the overlay's steps, which its bindings follow
+	// (ovlTracks); ovlC is the window drawing it, and ovlCancel stops
+	// the wake ovlStep waits for.
+	ovlRev    *mui.Signal[uint64]
+	ovlC      *mui.Context
+	ovlCancel func()
 	// streamFull is set while the window is full screen because the
 	// stream's controls made it so, which the stream's end undoes;
 	// streamFullSeen once the window was seen full screen since.
@@ -140,6 +146,8 @@ func NewApp(backend Backend) *App {
 	a.renameText = mui.NewSignal("")
 	a.fpMatch = mui.NewSignal(false)
 	a.statsGen = mui.NewSignal[uint64](0)
+	a.ovlRev = mui.NewSignal[uint64](0)
+	a.ovl.menuOpen = mui.NewSignal(false)
 	a.initSettingsState()
 	backend.Subscribe(a.Notify)
 	return a
@@ -557,7 +565,7 @@ func (a *App) leaveStreamFullscreen() {
 }
 
 func (a *App) disconnect() {
-	a.ovl.menuOpen = false
+	a.ovl.menuOpen.Set(false)
 	a.backend.Disconnect()
 	a.bump()
 }

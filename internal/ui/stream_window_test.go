@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 )
@@ -33,7 +34,7 @@ func newSplitTester(t *testing.T, b Backend) (*App, *fakeStreamWindow, *mui.Test
 	a := NewApp(b)
 	sw := &fakeStreamWindow{}
 	a.SetStreamWindow(sw)
-	a.SetStreamView(func(c *mui.Context) { mui.Box(c).Fill().Label("Video") })
+	a.SetStreamView(func() { mui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Label("Video") })
 	return a, sw, mui.NewTester(a.View, testWidth, testHeight), mui.NewTester(a.StreamView, testWidth, testHeight)
 }
 
@@ -74,13 +75,13 @@ func TestStreamWindowOpensOnConnect(t *testing.T) {
 	f.connectResult <- nil
 	streamUntil(t, a, launcher, stream)
 	stream.Frame()
-	if _, ok := stream.Access("Stream controls"); !ok {
+	if _, ok := stream.AccessNamed("Stream controls"); !ok {
 		t.Fatalf("overlay missing from the stream window: %q", stream.Texts())
 	}
-	if _, ok := stream.Access("Video"); !ok {
+	if _, ok := stream.AccessNamed("Video"); !ok {
 		t.Fatal("stream view missing from the stream window")
 	}
-	if _, ok := launcher.Access("Stream controls"); ok || !launcher.HasText("Hosts") {
+	if _, ok := launcher.AccessNamed("Stream controls"); ok || !launcher.HasText("Hosts") {
 		t.Fatalf("launcher while streaming: %q", launcher.Texts())
 	}
 	if sw.closes != 0 || len(sw.opens) != 1 {
@@ -155,7 +156,7 @@ func TestStreamWindowFailedConnect(t *testing.T) {
 	f.set(func(f *fakeBackend) { f.pair = PairState{Status: PairPending, HostName: "cabin-pc"} })
 	f.connectResult <- ErrPairingRequired
 	eventually(t, launcher, func() bool {
-		_, ok := launcher.Access("PIN")
+		_, ok := launcher.AccessNamed("PIN")
 		return ok && a.screen == ScreenHosts
 	})
 	if sw.open || sw.closes != 1 {
@@ -267,7 +268,7 @@ func TestStreamWindowHostClicks(t *testing.T) {
 	f.connectResult <- nil
 	streamUntil(t, a, launcher, stream)
 	stream.Frame()
-	if _, ok := stream.Access("Stream controls"); !ok || sw.closes != 0 {
+	if _, ok := stream.AccessNamed("Stream controls"); !ok || sw.closes != 0 {
 		t.Fatalf("after the switch: closes %d, stream window %q", sw.closes, stream.Texts())
 	}
 }
@@ -280,6 +281,7 @@ func TestStreamWindowFromPairing(t *testing.T) {
 	f.pair = PairState{Status: PairPaired, HostName: "bigboi"}
 	a, sw, launcher, _ := newSplitTester(t, f)
 	a.screen = ScreenStatistics
+	a.bump()
 	launcher.Frame()
 	f.set(func(f *fakeBackend) { f.tel = sampleTelemetry() })
 	launcher.Frame()
@@ -320,6 +322,7 @@ func TestSettingsOpenFullscreen(t *testing.T) {
 	f.settings.OpenFullscreen = true
 	a, tt := newTester(t, f)
 	a.screen = ScreenSettings
+	a.bump()
 	tt.Frame()
 	clickScrolled(t, tt, "Open streams in full screen")
 	if f.Settings().OpenFullscreen {

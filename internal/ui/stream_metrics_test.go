@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 	"github.com/planckdotgg/planck/pkg/defaults"
@@ -101,7 +102,7 @@ func TestMetricsKeepsClearOfDockedEdge(t *testing.T) {
 	f := streamFake()
 	f.layout = OverlayLayout{Placed: true, Dock: DockLeft, DockFrac: 0.5}
 	_, tt, _ := newStreamTester(t, f)
-	tt.Move(700, 400)
+	tt.MoveTo(mui.Point{X: 700, Y: 400})
 	tt.Frame()
 	showMetrics(t, tt)
 	head := bounds(t, tt, "Metrics window bar")
@@ -182,7 +183,7 @@ func TestReadMetricsSignals(t *testing.T) {
 	if !r.late || !r.lossy || !r.fecRaised {
 		t.Fatalf("late, lossy, raised FEC: %+v", r)
 	}
-	if col, name := r.figureColor(); name != "late" || col == (mui.Color{}) {
+	if col, name := r.figureColor(); name != "late" || col == (style.Color{}) {
 		t.Fatalf("figure %v %q", col, name)
 	}
 	tel.TotalMs = 16.6

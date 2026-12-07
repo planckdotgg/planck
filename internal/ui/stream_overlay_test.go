@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 	"github.com/planckdotgg/planck/pkg/defaults"
@@ -17,15 +18,28 @@ type streamProbe struct {
 	pressed bool
 }
 
-func (p *streamProbe) view(c *mui.Context) {
-	c.Key("probe-stream-input")
-	el := mui.Box(c).Fill().Label("Stream")
-	_, pressed := el.PressedButton()
-	if pressed && !p.pressed {
-		p.presses++
-	}
-	p.pressed = pressed
+func (p *streamProbe) view() {
+	mui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Label("Stream").OnPointer(func(ev mui.PointerEvent) {
+		switch ev.Kind {
+		case mui.PointerPress:
+			if !p.pressed {
+				p.presses++
+			}
+			p.pressed = true
+		case mui.PointerRelease, mui.PointerCancel:
+			p.pressed = false
+		}
+	})
 }
+
+func at(x, y float32) mui.Point { return mui.Point{X: x, Y: y} }
+
+// testerFrame is the frame a Tester's input step, and Advance, end with.
+const testerFrame = 16 * time.Millisecond
+
+// hold waits until d has passed since the last input: that input's own
+// frame and Advance's last frame take testerFrame each.
+func hold(tt *mui.Tester, d time.Duration) { tt.Advance(d - 2*testerFrame) }
 
 // newStreamTester connects at the tester's start, with a probe as the
 // stream view and the keys printed as on Windows.
@@ -50,7 +64,7 @@ func streamFake() *fakeBackend {
 
 func bounds(t *testing.T, tt *mui.Tester, name string) mui.Rect {
 	t.Helper()
-	info, ok := tt.Access(name)
+	info, ok := tt.AccessNamed(name)
 	if !ok {
 		t.Fatalf("no %q: %q", name, tt.Texts())
 	}
@@ -58,7 +72,7 @@ func bounds(t *testing.T, tt *mui.Tester, name string) mui.Rect {
 }
 
 func shows(tt *mui.Tester, name string) bool {
-	_, ok := tt.Access(name)
+	_, ok := tt.AccessNamed(name)
 	return ok
 }
 
@@ -67,17 +81,17 @@ func centre(r mui.Rect) (float32, float32) { return r.X + r.W/2, r.Y + r.H/2 }
 // drag presses at (x0, y0), moves to (x1, y1) in steps, a frame each,
 // slowly enough that nothing is thrown, and lets go.
 func drag(tt *mui.Tester, x0, y0, x1, y1 float32) {
-	tt.Move(x0, y0)
-	tt.Press(x0, y0)
+	tt.MoveTo(mui.Point{X: x0, Y: y0})
+	tt.Press(mui.Point{X: x0, Y: y0}, 0)
 	tt.Frame()
 	const steps = 12
 	for i := 1; i <= steps; i++ {
 		k := float32(i) / steps
-		tt.Move(x0+(x1-x0)*k, y0+(y1-y0)*k)
+		tt.MoveTo(mui.Point{X: x0 + (x1-x0)*k, Y: y0 + (y1-y0)*k})
 		tt.Advance(50 * time.Millisecond)
 	}
 	tt.Advance(100 * time.Millisecond)
-	tt.Release(x1, y1)
+	tt.Release(mui.Point{X: x1, Y: y1})
 	tt.Frame()
 }
 
@@ -102,7 +116,7 @@ func TestOverlayFirstStreamFloatsByTheLeftEdge(t *testing.T) {
 	}
 	snapshot(t, tt, "overlay-first-stream")
 	tt.Advance(tipFirst + 100*time.Millisecond)
-	tt.Move(900, 700)
+	tt.MoveTo(mui.Point{X: 900, Y: 700})
 	tt.Frame()
 	if tt.HasText("Ctrl Alt O") {
 		t.Fatal("first-stream tip still shows after 4 s")
@@ -129,11 +143,11 @@ func TestOverlayDragDocksWithin56(t *testing.T) {
 	}
 
 	bx, by := centre(bounds(t, tt, "Stream controls"))
-	tt.Move(bx, by)
-	tt.Press(bx, by)
+	tt.MoveTo(mui.Point{X: bx, Y: by})
+	tt.Press(mui.Point{X: bx, Y: by}, 0)
 	tt.Frame()
 	for i := 1; i <= 8; i++ {
-		tt.Move(bx+float32(i)*(testWidth-50-bx)/8, by)
+		tt.MoveTo(mui.Point{X: bx + float32(i)*(testWidth-50-bx)/8, Y: by})
 		tt.Advance(50 * time.Millisecond)
 	}
 	if !shows(tt, "Dock target") {
@@ -141,7 +155,7 @@ func TestOverlayDragDocksWithin56(t *testing.T) {
 	}
 	snapshot(t, tt, "overlay-dock-target")
 	tt.Advance(100 * time.Millisecond)
-	tt.Release(testWidth-50, by)
+	tt.Release(mui.Point{X: testWidth - 50, Y: by})
 	tt.Frame()
 	if a.ovl.dock != DockRight {
 		t.Fatalf("let go 50 px from the right edge: dock %v, want right", a.ovl.dock)
@@ -150,7 +164,7 @@ func TestOverlayDragDocksWithin56(t *testing.T) {
 		t.Fatal("round button still shows as it melts")
 	}
 	tt.Advance(meltTime + 50*time.Millisecond)
-	tt.Move(700, 400)
+	tt.MoveTo(mui.Point{X: 700, Y: 400})
 	tt.Frame()
 	tab, hit, _ := a.ovl.dockGeom()
 	if tab.X != testWidth-tabShort || tab.W != tabShort || tab.H != tabLong {
@@ -189,7 +203,7 @@ func dockedLeft(t *testing.T, f *fakeBackend) (*App, *mui.Tester, *streamProbe) 
 	t.Helper()
 	f.layout = OverlayLayout{Placed: true, Dock: DockLeft, DockFrac: 0.5}
 	a, tt, p := newStreamTester(t, f)
-	tt.Move(700, 400)
+	tt.MoveTo(mui.Point{X: 700, Y: 400})
 	tt.Frame()
 	return a, tt, p
 }
@@ -200,16 +214,16 @@ func dockedLeft(t *testing.T, f *fakeBackend) (*App, *mui.Tester, *streamProbe) 
 func TestOverlayEdgeDwellPopsOut(t *testing.T) {
 	a, tt, _ := dockedLeft(t, streamFake())
 	hx, hy := centre(bounds(t, tt, "Show stream controls"))
-	tt.Move(hx, hy)
-	tt.Advance(50 * time.Millisecond)
-	tt.Move(700, 400)
+	tt.MoveTo(mui.Point{X: hx, Y: hy})
+	hold(tt, 50*time.Millisecond)
+	tt.MoveTo(mui.Point{X: 700, Y: 400})
 	tt.Advance(time.Second)
 	if a.ovl.popped {
 		t.Fatal("a 50 ms crossing popped the button out")
 	}
 
-	tt.Move(hx, hy)
-	tt.Advance(dwellTime - 20*time.Millisecond)
+	tt.MoveTo(mui.Point{X: hx, Y: hy})
+	hold(tt, dwellTime-20*time.Millisecond)
 	if a.ovl.popped {
 		t.Fatal("popped out before the 80 ms dwell")
 	}
@@ -227,7 +241,7 @@ func TestOverlayEdgeDwellPopsOut(t *testing.T) {
 	}
 	snapshot(t, tt, "overlay-popped-out")
 
-	tt.Move(700, 400)
+	tt.MoveTo(mui.Point{X: 700, Y: 400})
 	tt.Advance(lingerTime - 100*time.Millisecond)
 	if !shows(tt, "Stream controls") {
 		t.Fatal("melted back before 900 ms")
@@ -247,29 +261,29 @@ func TestOverlayEdgeDwellPopsOut(t *testing.T) {
 func TestOverlayHitZonePressOpensMenu(t *testing.T) {
 	a, tt, p := dockedLeft(t, streamFake())
 	hx, hy := centre(bounds(t, tt, "Show stream controls"))
-	tt.ClickAt(hx, hy)
+	tt.ClickAt(mui.Point{X: hx, Y: hy})
 	tt.Frame()
 	tt.Advance(popOutTime + 20*time.Millisecond)
-	if !a.ovl.menuOpen || !tt.HasText("Immersive mode") {
-		t.Fatalf("hit zone press: menu open %v: %q", a.ovl.menuOpen, tt.Texts())
+	if !a.ovl.menuOpen.Peek() || !tt.HasText("Immersive mode") {
+		t.Fatalf("hit zone press: menu open %v: %q", a.ovl.menuOpen.Peek(), tt.Texts())
 	}
 	if p.presses != 0 {
 		t.Fatalf("hit zone press reached the stream %d times", p.presses)
 	}
-	tt.Move(700, 400)
+	tt.MoveTo(mui.Point{X: 700, Y: 400})
 	tt.Advance(3 * time.Second)
 	if !a.ovl.popped {
 		t.Fatal("button melted back while its menu is open")
 	}
 	bx, by := centre(bounds(t, tt, "Stream controls"))
-	tt.ClickAt(bx, by)
+	tt.ClickAt(mui.Point{X: bx, Y: by})
 	tt.Frame()
-	if a.ovl.menuOpen || tt.HasText("Immersive mode") {
+	if a.ovl.menuOpen.Peek() || tt.HasText("Immersive mode") {
 		t.Fatal("a press on the button left the menu open")
 	}
-	tt.ClickAt(bx, by)
+	tt.ClickAt(mui.Point{X: bx, Y: by})
 	tt.Frame()
-	if !a.ovl.menuOpen {
+	if !a.ovl.menuOpen.Peek() {
 		t.Fatal("a press on the button did not open the menu")
 	}
 }
@@ -301,13 +315,13 @@ func TestOverlayHideShortcut(t *testing.T) {
 	}
 	snapshot(t, tt, "overlay-hidden-toast")
 	hx, hy := centre(hit)
-	tt.ClickAt(hx, hy)
+	tt.ClickAt(mui.Point{X: hx, Y: hy})
 	tt.Frame()
 	if p.presses != 1 {
 		t.Fatalf("press where the hidden tab was: stream got %d presses, want 1", p.presses)
 	}
 	toast := bounds(t, tt, "Overlay hidden")
-	tt.ClickAt(centre(toast))
+	tt.ClickAt(at(centre(toast)))
 	tt.Frame()
 	if p.presses != 2 {
 		t.Fatalf("press on the toast: stream got %d presses, want 2", p.presses)
@@ -381,12 +395,12 @@ func TestMenuOpensInward(t *testing.T) {
 		}
 		tt.Key(0, mui.KeyEscape)
 		tt.Frame()
-		if shows(tt, "VSync: Off") || !a.ovl.menuOpen {
-			t.Fatalf("first Escape: flyout shown %v, menu open %v; want the flyout closed alone", shows(tt, "VSync: Off"), a.ovl.menuOpen)
+		if shows(tt, "VSync: Off") || !a.ovl.menuOpen.Peek() {
+			t.Fatalf("first Escape: flyout shown %v, menu open %v; want the flyout closed alone", shows(tt, "VSync: Off"), a.ovl.menuOpen.Peek())
 		}
 		tt.Key(0, mui.KeyEscape)
 		tt.Frame()
-		if a.ovl.menuOpen {
+		if a.ovl.menuOpen.Peek() {
 			t.Fatal("second Escape left the menu open")
 		}
 	}
@@ -403,12 +417,12 @@ func TestMenuEscapeClosesFlyoutFirst(t *testing.T) {
 	}
 	tt.Key(0, mui.KeyEscape)
 	tt.Frame()
-	if shows(tt, "Codec: PyroWave") || !a.ovl.menuOpen {
+	if shows(tt, "Codec: PyroWave") || !a.ovl.menuOpen.Peek() {
 		t.Fatal("first Escape did not close the flyout alone")
 	}
 	tt.Key(0, mui.KeyEscape)
 	tt.Frame()
-	if a.ovl.menuOpen {
+	if a.ovl.menuOpen.Peek() {
 		t.Fatal("second Escape left the menu open")
 	}
 }
@@ -427,7 +441,7 @@ func openMenu(t *testing.T, tt *mui.Tester) {
 // name, inside its bounds.
 func inForce(t *testing.T, tt *mui.Tester, name string) bool {
 	t.Helper()
-	info, ok := tt.Access(name)
+	info, ok := tt.AccessNamed(name)
 	if !ok {
 		t.Fatalf("no %q: %q", name, tt.Texts())
 	}
@@ -501,7 +515,7 @@ func TestMenuColorFlyoutDisables444(t *testing.T) {
 	if got := f.override("h-bigboi"); got.BitDepth != "8" || got.Chroma != "420" {
 		t.Fatalf("color: %+v", got)
 	}
-	if !a.ovl.menuOpen || !shows(tt, "Color: 8-bit 4:2:0") {
+	if !a.ovl.menuOpen.Peek() || !shows(tt, "Color: 8-bit 4:2:0") {
 		t.Fatal("picking a choice closed the flyout or the menu")
 	}
 
@@ -532,7 +546,7 @@ func TestMenuSwitchesStayOpen(t *testing.T) {
 	if !win.full || !s.SystemKeysCapture || !s.ClipboardSend || !s.ClipboardReceive || !s.AudioMuted {
 		t.Fatalf("full screen %v, settings %+v", win.full, s)
 	}
-	if !a.ovl.menuOpen {
+	if !a.ovl.menuOpen.Peek() {
 		t.Fatal("a switch closed the menu")
 	}
 	if !tt.HasText("muted · mic on") {
@@ -551,7 +565,7 @@ func TestMenuSwitchesStayOpen(t *testing.T) {
 	}
 	click(t, tt, "Bitrate")
 	slider := bounds(t, tt, "Video bitrate")
-	tt.ClickAt(slider.X+slider.W/2, slider.Y+slider.H/2)
+	tt.ClickAt(mui.Point{X: slider.X + slider.W/2, Y: slider.Y + slider.H/2})
 	tt.Frame()
 	if got := f.override("h-bigboi").BitrateMbps; got < 400 || got > 600 || got%5 != 0 {
 		t.Fatalf("bitrate from the slider's middle: %d", got)
@@ -594,7 +608,7 @@ func TestOverlayPressesIsolated(t *testing.T) {
 	tt.Frame()
 	press := func(what string, x, y float32, want int) {
 		t.Helper()
-		tt.ClickAt(x, y)
+		tt.ClickAt(mui.Point{X: x, Y: y})
 		tt.Frame()
 		if p.presses != want {
 			t.Fatalf("press on %s at %v, %v: stream has %d presses, want %d", what, x, y, p.presses, want)
@@ -606,7 +620,7 @@ func TestOverlayPressesIsolated(t *testing.T) {
 	press("the metrics figure", m.X+30, m.Y+120, 1)
 	b := bounds(t, tt, "Stream controls")
 	press("the button", b.X+b.W/2, b.Y+b.H/2, 1)
-	if !a.ovl.menuOpen {
+	if !a.ovl.menuOpen.Peek() {
 		t.Fatal("button press did not open the menu")
 	}
 	menu := bounds(t, tt, "Stream controls menu")
@@ -618,14 +632,14 @@ func TestOverlayPressesIsolated(t *testing.T) {
 		t.Fatalf("flyout footnote missing: %q", tt.Texts())
 	}
 	press("the flyout's footnote", note.X+10, note.Y+note.H/2, 1)
-	if !a.ovl.menuOpen {
+	if !a.ovl.menuOpen.Peek() {
 		t.Fatal("a press inside the menu closed it")
 	}
 	if inside(menu, 150, 850) {
 		t.Fatalf("menu %+v covers the point meant to be outside it", menu)
 	}
 	press("the stream beside the open menu", 150, 850, 2)
-	if a.ovl.menuOpen {
+	if a.ovl.menuOpen.Peek() {
 		t.Fatal("a press on the stream left the menu open")
 	}
 }
@@ -636,20 +650,20 @@ func TestOverlayPressesIsolated(t *testing.T) {
 func TestOverlayDragOffTheEdge(t *testing.T) {
 	a, tt, _ := dockedLeft(t, streamFake())
 	hx, hy := centre(bounds(t, tt, "Show stream controls"))
-	tt.Move(hx, hy)
+	tt.MoveTo(mui.Point{X: hx, Y: hy})
 	tt.Advance(dwellTime + popOutTime + 20*time.Millisecond)
 	bx, by := centre(bounds(t, tt, "Stream controls"))
-	tt.Press(bx, by)
+	tt.Press(mui.Point{X: bx, Y: by}, 0)
 	tt.Frame()
 	for i := 1; i <= 30; i++ {
-		tt.Move(bx+float32(i)*20, by)
+		tt.MoveTo(mui.Point{X: bx + float32(i)*20, Y: by})
 		tt.Advance(60 * time.Millisecond)
 	}
 	if !shows(tt, "Stream controls") {
 		t.Fatal("the button melted back into its dock while dragged")
 	}
 	tt.Advance(100 * time.Millisecond)
-	tt.Release(bx+600, by)
+	tt.Release(mui.Point{X: bx + 600, Y: by})
 	tt.Advance(time.Second)
 	if a.ovl.dock != DockNone {
 		t.Fatalf("let go mid-view: dock %v", a.ovl.dock)
@@ -663,9 +677,9 @@ func TestOverlayReducedMotionPopsAtOnce(t *testing.T) {
 	f := streamFake()
 	f.layout = OverlayLayout{Placed: true, Dock: DockLeft, DockFrac: 0.5}
 	a := NewApp(f)
-	tt := mui.NewTesterWith(a.View, testWidth, testHeight, mui.TesterOptions{Preferences: mui.Preferences{ReduceMotion: true}})
+	tt := mui.NewTesterWith(a.View, testWidth, testHeight, mui.TesterOptions{ReduceMotion: true})
 	hx, hy := centre(bounds(t, tt, "Show stream controls"))
-	tt.Move(hx, hy)
+	tt.MoveTo(mui.Point{X: hx, Y: hy})
 	tt.Advance(dwellTime + time.Millisecond)
 	tt.Frame()
 	if !shows(tt, "Stream controls") {

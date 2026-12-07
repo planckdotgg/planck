@@ -19,6 +19,10 @@ func waitMuted(t *testing.T, f *fakeBackend, tt *mui.Tester, want bool) {
 		tt.Frame()
 		time.Sleep(5 * time.Millisecond)
 	}
+	// ToggleMic's goroutine notifies the app after the backend changed;
+	// the view follows once that post runs.
+	time.Sleep(20 * time.Millisecond)
+	tt.Frame()
 	tt.Frame()
 }
 

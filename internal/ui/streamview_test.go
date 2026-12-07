@@ -19,7 +19,7 @@ func TestStreamViewClearsBackground(t *testing.T) {
 
 	app, _ := newTester(t, f)
 	built := 0
-	app.SetStreamView(func(c *mui.Context) { built++ })
+	app.SetStreamView(func() { built++ })
 	tt := mui.NewTester(app.View, 1440, 900)
 	if built == 0 {
 		t.Fatal("stream view not built")
@@ -27,7 +27,7 @@ func TestStreamViewClearsBackground(t *testing.T) {
 	if _, _, _, a := tt.Image().At(20, 880).RGBA(); a != 0 {
 		t.Fatalf("stream view background: alpha %#x, want clear", a)
 	}
-	if _, ok := tt.Access("Stream controls"); !ok {
+	if _, ok := tt.AccessNamed("Stream controls"); !ok {
 		t.Fatal("overlay button missing over the stream view")
 	}
 

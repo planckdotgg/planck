@@ -12,8 +12,8 @@ import (
 func grab(t *testing.T, tt *mui.Tester) (float32, float32) {
 	t.Helper()
 	bx, by := centre(bounds(t, tt, "Stream controls"))
-	tt.Move(bx, by)
-	tt.Press(bx, by)
+	tt.MoveTo(mui.Point{X: bx, Y: by})
+	tt.Press(mui.Point{X: bx, Y: by}, 0)
 	tt.Frame()
 	return bx, by
 }
@@ -23,7 +23,7 @@ func grab(t *testing.T, tt *mui.Tester) (float32, float32) {
 func moveTo(tt *mui.Tester, x0, y0, x1, y1 float32, steps int, each func()) {
 	for i := 1; i <= steps; i++ {
 		k := float32(i) / float32(steps)
-		tt.Move(x0+(x1-x0)*k, y0+(y1-y0)*k)
+		tt.MoveTo(mui.Point{X: x0 + (x1-x0)*k, Y: y0 + (y1-y0)*k})
 		tt.Advance(16 * time.Millisecond)
 		if each != nil {
 			each()
@@ -34,7 +34,7 @@ func moveTo(tt *mui.Tester, x0, y0, x1, y1 float32, steps int, each func()) {
 // targetEdge is the edge the lit dock target sits on, from its tab's shape
 // and place, or DockNone when none shows.
 func targetEdge(tt *mui.Tester) DockEdge {
-	info, ok := tt.Access("Dock target")
+	info, ok := tt.AccessNamed("Dock target")
 	if !ok {
 		return DockNone
 	}
@@ -62,7 +62,7 @@ func TestDockTargetStaysWhileHeldStill(t *testing.T) {
 			t.Fatalf("held still %d ms in the dock zone: no dock target", (i+1)*50)
 		}
 	}
-	tt.Release(testWidth-40, 300)
+	tt.Release(mui.Point{X: testWidth - 40, Y: 300})
 	tt.Frame()
 }
 
@@ -77,7 +77,7 @@ func TestDockTargetSameMovingOrStill(t *testing.T) {
 	moving := shows(tt, "Dock target")
 	tt.Advance(500 * time.Millisecond)
 	still := shows(tt, "Dock target")
-	tt.Release(x, 300)
+	tt.Release(mui.Point{X: x, Y: 300})
 	tt.Frame()
 	if moving != still || still {
 		t.Fatalf("button %v px from the edge: target lit %v moving, %v still; want unlit both", testWidth-x, moving, still)
@@ -99,7 +99,7 @@ func TestDockTargetFollowsTheButton(t *testing.T) {
 		}
 		frames++
 	})
-	tt.Release(testWidth-40, 700)
+	tt.Release(mui.Point{X: testWidth - 40, Y: 700})
 	tt.Frame()
 	if frames != 15 {
 		t.Fatalf("checked %d frames", frames)
@@ -118,13 +118,13 @@ func TestDockTargetHoldsItsEdgeInACorner(t *testing.T) {
 		if i%2 == 0 {
 			x = 60
 		}
-		tt.Move(x, 40)
+		tt.MoveTo(mui.Point{X: x, Y: 40})
 		tt.Advance(16 * time.Millisecond)
 		if e := targetEdge(tt); len(seen) == 0 || seen[len(seen)-1] != e {
 			seen = append(seen, e)
 		}
 	}
-	tt.Release(52, 40)
+	tt.Release(mui.Point{X: 52, Y: 40})
 	tt.Frame()
 	if len(seen) > 2 || seen[len(seen)-1] == DockNone {
 		t.Fatalf("lit edges as the pointer wobbled in the corner: %v", seen)
@@ -139,7 +139,7 @@ func TestDockLandsWhereTargetShows(t *testing.T) {
 	moveTo(tt, bx, by, testWidth-40, 250, 20, nil)
 	moveTo(tt, testWidth-40, 250, testWidth-40, 330, 5, nil)
 	want := bounds(t, tt, "Dock target")
-	tt.Release(testWidth-40, 330)
+	tt.Release(mui.Point{X: testWidth - 40, Y: 330})
 	tt.Frame()
 	tt.Advance(time.Second)
 	tab, _, _ := a.ovl.dockGeom()

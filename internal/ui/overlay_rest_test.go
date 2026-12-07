@@ -41,7 +41,7 @@ func newRestTester(t *testing.T, f *fakeBackend) (*App, *mui.Tester, *overlayLog
 // hovering it makes it live, and it rests again once the pointer leaves.
 func TestRestingButtonKeepsDirect(t *testing.T) {
 	_, tt, log := newRestTester(t, streamFake())
-	tt.Move(900, 700)
+	tt.MoveTo(mui.Point{X: 900, Y: 700})
 	tt.Frame()
 	if s := log.last(t); !s.Live() {
 		t.Fatalf("first-stream tip showing: state %+v, want live", s)
@@ -71,15 +71,15 @@ func TestRestingButtonKeepsDirect(t *testing.T) {
 	tt.Advance(idleTime + dimTime)
 	check("idle, dimmed", 1-0.65)
 
-	tt.Move(btn.X+btn.W+40, btn.Y)
+	tt.MoveTo(mui.Point{X: btn.X + btn.W + 40, Y: btn.Y})
 	tt.Frame()
 	check("pointer near", 1)
-	tt.Move(centre(btn))
+	tt.MoveTo(at(centre(btn)))
 	tt.Frame()
 	if s := log.last(t); !s.Live() {
 		t.Fatalf("button hovered: state %+v, want live", s)
 	}
-	tt.Move(900, 700)
+	tt.MoveTo(mui.Point{X: 900, Y: 700})
 	tt.Advance(idleTime + dimTime + 100*time.Millisecond)
 	check("idle again", 1-0.65)
 }
@@ -91,7 +91,7 @@ func TestRestingTabKeepsDirect(t *testing.T) {
 	f := streamFake()
 	f.layout = OverlayLayout{Placed: true, Dock: DockLeft, DockFrac: 0.5}
 	a, tt, log := newRestTester(t, f)
-	tt.Move(900, 700)
+	tt.MoveTo(mui.Point{X: 900, Y: 700})
 	tt.Frame()
 	s := log.last(t)
 	if s.Live() || s.Rest == nil || len(s.Rest.Boxes) != 2 || s.Rest.Mark.W != 0 {
