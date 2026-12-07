@@ -16,21 +16,24 @@ import (
 	"github.com/planckdotgg/planck/pkg/defaults"
 )
 
-// GTK 3 and GDK through purego: MyGo's Linux backend loaded them already.
+// GTK 4 and GDK through purego: MyGo's Linux backend loaded them already.
+// GTK 4 sets cursors on widgets, and grabs the keyboard for a toplevel
+// through its system shortcuts inhibitor.
 var gdk struct {
 	once sync.Once
 	err  error
 
-	windowSetCursor, windowGetCursor, cursorNewFromName, cursorNewFromPixbuf, objectUnref uintptr
-	pixbufNewFromData, pixbufCopy, displayGetDefault, displayDefaultSeat                  uintptr
-	seatGrab, seatUngrab, monitorAtWindow, monitorGeometry, monitorScale, monitorRefresh  uintptr
-	widgetScale                                                                           uintptr
+	widgetSetCursor, widgetGetCursor, cursorNewFromName, cursorNewFromTexture, objectUnref, objectGetProperty uintptr
+	valueInit, valueGetBoolean, valueUnset                                                                    uintptr
+	memoryTextureNew, bytesNew, bytesUnref, displayGetDefault                                                 uintptr
+	inhibitShortcuts, restoreShortcuts, monitorAtSurface, monitorGeometry, monitorScale, monitorRefresh       uintptr
+	widgetScale                                                                                               uintptr
 }
 
 func loadGDK() error {
 	gdk.once.Do(func() {
 		libs := map[string]uintptr{}
-		for _, n := range []string{"libgtk-3.so.0", "libgdk-3.so.0", "libgobject-2.0.so.0", "libgdk_pixbuf-2.0.so.0"} {
+		for _, n := range []string{"libgtk-4.so.1", "libgobject-2.0.so.0", "libglib-2.0.so.0"} {
 			h, err := purego.Dlopen(n, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 			if err != nil {
 				gdk.err = err
@@ -43,22 +46,26 @@ func loadGDK() error {
 			p    *uintptr
 			name string
 		}{
-			{"libgdk-3.so.0", &gdk.windowSetCursor, "gdk_window_set_cursor"},
-			{"libgdk-3.so.0", &gdk.windowGetCursor, "gdk_window_get_cursor"},
-			{"libgdk-3.so.0", &gdk.cursorNewFromName, "gdk_cursor_new_from_name"},
-			{"libgdk-3.so.0", &gdk.cursorNewFromPixbuf, "gdk_cursor_new_from_pixbuf"},
-			{"libgdk-3.so.0", &gdk.displayGetDefault, "gdk_display_get_default"},
-			{"libgdk-3.so.0", &gdk.displayDefaultSeat, "gdk_display_get_default_seat"},
-			{"libgdk-3.so.0", &gdk.seatGrab, "gdk_seat_grab"},
-			{"libgdk-3.so.0", &gdk.seatUngrab, "gdk_seat_ungrab"},
-			{"libgdk-3.so.0", &gdk.monitorAtWindow, "gdk_display_get_monitor_at_window"},
-			{"libgdk-3.so.0", &gdk.monitorGeometry, "gdk_monitor_get_geometry"},
-			{"libgdk-3.so.0", &gdk.monitorScale, "gdk_monitor_get_scale_factor"},
-			{"libgdk-3.so.0", &gdk.monitorRefresh, "gdk_monitor_get_refresh_rate"},
-			{"libgtk-3.so.0", &gdk.widgetScale, "gtk_widget_get_scale_factor"},
+			{"libgtk-4.so.1", &gdk.widgetSetCursor, "gtk_widget_set_cursor"},
+			{"libgtk-4.so.1", &gdk.widgetGetCursor, "gtk_widget_get_cursor"},
+			{"libgtk-4.so.1", &gdk.widgetScale, "gtk_widget_get_scale_factor"},
+			{"libgtk-4.so.1", &gdk.cursorNewFromName, "gdk_cursor_new_from_name"},
+			{"libgtk-4.so.1", &gdk.cursorNewFromTexture, "gdk_cursor_new_from_texture"},
+			{"libgtk-4.so.1", &gdk.memoryTextureNew, "gdk_memory_texture_new"},
+			{"libgtk-4.so.1", &gdk.displayGetDefault, "gdk_display_get_default"},
+			{"libgtk-4.so.1", &gdk.inhibitShortcuts, "gdk_toplevel_inhibit_system_shortcuts"},
+			{"libgtk-4.so.1", &gdk.restoreShortcuts, "gdk_toplevel_restore_system_shortcuts"},
+			{"libgtk-4.so.1", &gdk.monitorAtSurface, "gdk_display_get_monitor_at_surface"},
+			{"libgtk-4.so.1", &gdk.monitorGeometry, "gdk_monitor_get_geometry"},
+			{"libgtk-4.so.1", &gdk.monitorScale, "gdk_monitor_get_scale_factor"},
+			{"libgtk-4.so.1", &gdk.monitorRefresh, "gdk_monitor_get_refresh_rate"},
 			{"libgobject-2.0.so.0", &gdk.objectUnref, "g_object_unref"},
-			{"libgdk_pixbuf-2.0.so.0", &gdk.pixbufNewFromData, "gdk_pixbuf_new_from_data"},
-			{"libgdk_pixbuf-2.0.so.0", &gdk.pixbufCopy, "gdk_pixbuf_copy"},
+			{"libgobject-2.0.so.0", &gdk.objectGetProperty, "g_object_get_property"},
+			{"libgobject-2.0.so.0", &gdk.valueInit, "g_value_init"},
+			{"libgobject-2.0.so.0", &gdk.valueGetBoolean, "g_value_get_boolean"},
+			{"libgobject-2.0.so.0", &gdk.valueUnset, "g_value_unset"},
+			{"libglib-2.0.so.0", &gdk.bytesNew, "g_bytes_new"},
+			{"libglib-2.0.so.0", &gdk.bytesUnref, "g_bytes_unref"},
 		} {
 			sym, err := purego.Dlsym(libs[f.lib], f.name)
 			if err != nil {
@@ -118,7 +125,7 @@ func windowDisplay(w *mygo.Window) defaults.ClientDisplay {
 	if err != nil {
 		return defaults.ClientDisplay{}
 	}
-	m := ccall(gdk.monitorAtWindow, ccall(gdk.displayGetDefault), n.GdkWindow)
+	m := ccall(gdk.monitorAtSurface, ccall(gdk.displayGetDefault), n.GdkSurface)
 	if m == 0 {
 		return defaults.ClientDisplay{}
 	}
@@ -130,3 +137,19 @@ func windowDisplay(w *mygo.Window) defaults.ClientDisplay {
 }
 
 func unsafePointer(b []byte) unsafe.Pointer { return unsafe.Pointer(&b[0]) }
+
+// objectBool reads the boolean property name of a GObject, through a
+// GValue: g_object_get is variadic, which purego does not call.
+func objectBool(obj uintptr, name string) bool {
+	n := cstr(name)
+	// GValue: a GType and two 8-byte words of data, zeroed as G_VALUE_INIT.
+	v := new([3]uint64)
+	ccall(gdk.valueInit, uintptr(unsafe.Pointer(v)), gTypeBoolean)
+	defer ccall(gdk.valueUnset, uintptr(unsafe.Pointer(v)))
+	ccall(gdk.objectGetProperty, obj, uintptr(unsafe.Pointer(&n[0])), uintptr(unsafe.Pointer(v)))
+	return int32(ccall(gdk.valueGetBoolean, uintptr(unsafe.Pointer(v)))) != 0
+}
+
+// gTypeBoolean is G_TYPE_BOOLEAN, the fundamental type 5 shifted by
+// G_TYPE_FUNDAMENTAL_SHIFT.
+const gTypeBoolean = 5 << 2

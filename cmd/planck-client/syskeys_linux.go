@@ -14,16 +14,20 @@ import (
 
 // linuxTap captures the system's keys through the window's seat. On
 // Wayland the compositor's shortcuts inhibitor passes them to the window,
-// and the seat's own wl_keyboard reports them; on X11 GTK's keyboard grab
-// keeps them from the window manager, and XInput 2 raw key events report
-// them. Either way the window still sees every key, so on's verdict only
+// and the seat's own wl_keyboard reports them; on X11 GTK 4's system
+// shortcuts inhibitor, a keyboard grab of the focused toplevel, keeps them
+// from the window manager, and XInput 2 raw key events report them. GTK
+// lets go of that grab as the window loses the focus, as the capture
+// stops then too. Either way the window still sees every key, so on's verdict only
 // says which keys the stream view must leave alone.
 type linuxTap struct {
 	win func() *mygo.Window
 
-	mu      sync.Mutex
-	s       *seat
-	grabbed bool
+	mu sync.Mutex
+	s  *seat
+	// grabbed is the toplevel whose system shortcuts GTK inhibits, on
+	// X11; 0 for none.
+	grabbed uintptr
 }
 
 func newKeyTap(win func() *mygo.Window) keyTap { return &linuxTap{win: win} }
@@ -62,12 +66,12 @@ func (t *linuxTap) startMain(on func(tapEvent) bool) error {
 		if err := loadGDK(); err != nil {
 			return err
 		}
-		// GDK_SEAT_CAPABILITY_KEYBOARD, no owner events.
-		seat := ccall(gdk.displayDefaultSeat, ccall(gdk.displayGetDefault))
-		if status := ccall(gdk.seatGrab, seat, s.native.GdkWindow, 8, 0, 0, 0, 0, 0); int32(status) != 0 {
+		top := s.native.GdkSurface
+		ccall(gdk.inhibitShortcuts, top, 0)
+		if !objectBool(top, "shortcuts-inhibited") {
 			return errTapDenied{hint: "Another app holds the keyboard."}
 		}
-		t.grabbed = true
+		t.grabbed = top
 	}
 	s.keys.Store(&keys)
 	t.s = s
@@ -85,9 +89,9 @@ func (t *linuxTap) stop() {
 		if t.s.x == nil {
 			t.s.inhibit(false)
 		}
-		if t.grabbed && loadGDK() == nil {
-			ccall(gdk.seatUngrab, ccall(gdk.displayDefaultSeat, ccall(gdk.displayGetDefault)))
-			t.grabbed = false
+		if t.grabbed != 0 && loadGDK() == nil {
+			ccall(gdk.restoreShortcuts, t.grabbed)
+			t.grabbed = 0
 		}
 		t.s = nil
 	})

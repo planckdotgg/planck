@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	mui "github.com/egoist/mygo/ui"
 
 	"github.com/planckdotgg/planck/assets"
 	"github.com/planckdotgg/planck/internal/calibrate"
@@ -218,7 +219,10 @@ type videoView struct {
 	// and size a stream starting before its window has stand in.
 	win, main atomic.Pointer[mygo.Window]
 	cur       atomic.Pointer[surfaceSink]
-	streams   *streamWindows
+	// curChanged has the stream view draw the current surface's picture
+	// anew, from any goroutine; nil before the view is made.
+	curChanged atomic.Pointer[func()]
+	streams    *streamWindows
 	// surfaces counts the surfaces on win, until each has closed; closed
 	// hears each close, on the main thread.
 	surfaces atomic.Int32
@@ -305,8 +309,28 @@ func (v *videoView) detach() { v.win.Store(nil) }
 // picture draws the stream's frames in the view where its surface has the
 // UI draw them (Linux picture mode), nothing elsewhere.
 func (v *videoView) picture() {
-	if s := v.cur.Load(); s != nil {
-		s.host.picture()
+	c := mui.Current()
+	gen := mui.NewSignal[uint64](0)
+	changed := func() { c.Post(func() { gen.Set(gen.Peek() + 1) }) }
+	v.curChanged.Store(&changed)
+	mui.OnCleanup(func() { v.curChanged.CompareAndSwap(&changed, nil) })
+	mui.DynamicOn(gen.Get, func(uint64) {
+		if s := v.cur.Load(); s != nil {
+			s.host.picture()
+		}
+	})
+}
+
+// setCur makes s, or none for nil, the surface the stream shows, and has
+// the view draw its picture.
+func (v *videoView) setCur(old, s *surfaceSink) {
+	if old == nil {
+		v.cur.Store(s)
+	} else if !v.cur.CompareAndSwap(old, s) {
+		return
+	}
+	if f := v.curChanged.Load(); f != nil {
+		(*f)()
 	}
 }
 
@@ -428,7 +452,7 @@ func (v *videoView) open(cfg decode.Config) (session.Sink, error) {
 		v.drawable.Store(packSize(h.surf.Size()))
 		return err
 	}
-	v.cur.Store(s)
+	v.setCur(nil, s)
 	v.resize.Store(true)
 	return s, nil
 }
@@ -490,7 +514,7 @@ func (s *surfaceSink) Submit(au []byte, pts int64) (player.Timing, error) {
 func (s *surfaceSink) Close() error {
 	s.resizing.Lock()
 	err := s.p.Close()
-	s.v.cur.CompareAndSwap(s, nil)
+	s.v.setCur(s, nil)
 	s.resizing.Unlock()
 	mygo.RunOnMain(func() {
 		if s.host.surf.Direct() {

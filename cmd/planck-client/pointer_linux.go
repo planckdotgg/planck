@@ -11,7 +11,7 @@ import (
 // linuxPointer holds the pointer through the window's seat: Wayland's
 // pointer constraints with relative pointer motion, or on X11 XFixes
 // barriers with XInput 2 raw motion. The cursor hides with GDK's blank
-// cursor on MyGo's event window, which MyGo sets its own on again.
+// cursor on the widget MyGo draws in, which wins over MyGo's own.
 type linuxPointer struct {
 	win    func() *mygo.Window
 	motion func(dx, dy float64)
@@ -37,14 +37,14 @@ func (p *linuxPointer) seat() *seat {
 }
 
 func (p *linuxPointer) hide() {
-	if s := p.seat(); s != nil && loadGDK() == nil && s.native.EventWindow != 0 {
-		ccall(gdk.windowSetCursor, s.native.EventWindow, blankCursor())
+	if s := p.seat(); s != nil && loadGDK() == nil && s.native.Area != 0 {
+		ccall(gdk.widgetSetCursor, s.native.Area, blankCursor())
 	}
 }
 
 func (p *linuxPointer) show() {
-	if s := p.seat(); s != nil && loadGDK() == nil && s.native.EventWindow != 0 {
-		ccall(gdk.windowSetCursor, s.native.EventWindow, 0)
+	if s := p.seat(); s != nil && loadGDK() == nil && s.native.Area != 0 {
+		ccall(gdk.widgetSetCursor, s.native.Area, 0)
 	}
 }
 
@@ -86,7 +86,7 @@ var blank uintptr
 func blankCursor() uintptr {
 	if blank == 0 {
 		name := cstr("none")
-		blank = ccall(gdk.cursorNewFromName, ccall(gdk.displayGetDefault), uintptr(unsafe.Pointer(&name[0])))
+		blank = ccall(gdk.cursorNewFromName, uintptr(unsafe.Pointer(&name[0])), 0)
 	}
 	return blank
 }

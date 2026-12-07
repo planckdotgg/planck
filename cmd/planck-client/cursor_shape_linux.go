@@ -8,10 +8,11 @@ import (
 	"github.com/planckdotgg/planck/pkg/wire"
 )
 
-// gdkHostCursor sets GdkCursors made of the host's shapes on MyGo's event
-// window, sized as the host's DPI sizes them at GTK's scale. MyGo sets its
-// own cursor there as the pointer enters and as its elements ask for
-// another, so set puts the host's back whenever it finds another one.
+// gdkHostCursor sets GdkCursors made of the host's shapes on the widget
+// MyGo draws in, sized as the host's DPI sizes them at GTK's scale. GTK 4
+// shows the cursor of the innermost widget under the pointer that has
+// one, so the one set there wins over MyGo's, on the widget around it;
+// set still puts the host's back if it finds another one.
 type gdkHostCursor struct {
 	win   func() *mygo.Window
 	cache cursorCache[uint64, uintptr]
@@ -22,8 +23,9 @@ func newHostCursor(win func() *mygo.Window) hostCursorSys {
 	return &gdkHostCursor{win: win, cache: cursorCache[uint64, uintptr]{free: func(c uintptr) { ccall(gdk.objectUnref, c) }}}
 }
 
-// eventWindow is MyGo's event window of the current window, 0 without.
-func (c *gdkHostCursor) eventWindow() uintptr {
+// area is the widget MyGo draws the current window's content in, 0
+// without.
+func (c *gdkHostCursor) area() uintptr {
 	if loadGDK() != nil {
 		return 0
 	}
@@ -35,11 +37,11 @@ func (c *gdkHostCursor) eventWindow() uintptr {
 	if err != nil {
 		return 0
 	}
-	return s.native.EventWindow
+	return s.native.Area
 }
 
 func (c *gdkHostCursor) set(shape *wire.CursorShape) bool {
-	win := c.eventWindow()
+	win := c.area()
 	if win == 0 {
 		return false
 	}
@@ -54,17 +56,17 @@ func (c *gdkHostCursor) set(shape *wire.CursorShape) bool {
 		}
 		want = cur
 	}
-	if ccall(gdk.windowGetCursor, win) == want {
+	if ccall(gdk.widgetGetCursor, win) == want {
 		return false
 	}
-	ccall(gdk.windowSetCursor, win, want)
+	ccall(gdk.widgetSetCursor, win, want)
 	c.ours = want
 	return true
 }
 
 func (c *gdkHostCursor) unset() {
-	if win := c.eventWindow(); win != 0 && c.ours != 0 && ccall(gdk.windowGetCursor, win) == c.ours {
-		ccall(gdk.windowSetCursor, win, 0)
+	if win := c.area(); win != 0 && c.ours != 0 && ccall(gdk.widgetGetCursor, win) == c.ours {
+		ccall(gdk.widgetSetCursor, win, 0)
 	}
 	c.ours = 0
 }
@@ -75,8 +77,8 @@ func (c *gdkHostCursor) close() {
 }
 
 // newGdkCursor makes a cursor of shape at 100% (96 DPI): GDK scales it
-// to the window's scale on its own. The pixbuf is copied so that it owns
-// its pixels.
+// to the window's scale on its own. The texture copies the pixels, which
+// GBytes holds.
 func newGdkCursor(shape *wire.CursorShape) uintptr {
 	w, h := int(shape.Width), int(shape.Height)
 	if w == 0 || h == 0 || len(shape.RGBA) < w*h*4 {
@@ -89,16 +91,19 @@ func newGdkCursor(shape *wire.CursorShape) uintptr {
 		hx, hy = int(float64(hx)*k), int(float64(hy)*k)
 		w, h = nw, nh
 	}
-	// GDK_COLORSPACE_RGB, with alpha, 8 bits a sample.
-	tmp := ccall(gdk.pixbufNewFromData, uintptr(unsafePointer(px)), 0, 1, 8, uintptr(w), uintptr(h), uintptr(w*4), 0, 0)
-	if tmp == 0 {
+	bytes := ccall(gdk.bytesNew, uintptr(unsafePointer(px)), uintptr(w*h*4))
+	if bytes == 0 {
 		return 0
 	}
-	pix := ccall(gdk.pixbufCopy, tmp)
-	ccall(gdk.objectUnref, tmp)
-	if pix == 0 {
+	defer ccall(gdk.bytesUnref, bytes)
+	tex := ccall(gdk.memoryTextureNew, uintptr(w), uintptr(h), gdkMemoryR8G8B8A8, bytes, uintptr(w*4))
+	if tex == 0 {
 		return 0
 	}
-	defer ccall(gdk.objectUnref, pix)
-	return ccall(gdk.cursorNewFromPixbuf, ccall(gdk.displayGetDefault), pix, uintptr(min(hx, w-1)), uintptr(min(hy, h-1)))
+	defer ccall(gdk.objectUnref, tex)
+	return ccall(gdk.cursorNewFromTexture, tex, uintptr(min(hx, w-1)), uintptr(min(hy, h-1)), 0)
 }
+
+// gdkMemoryR8G8B8A8 is GDK_MEMORY_R8G8B8A8: bytes in that order, alpha
+// not premultiplied.
+const gdkMemoryR8G8B8A8 = 5

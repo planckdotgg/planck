@@ -24,16 +24,24 @@ type surfaceHost struct {
 
 // newSurfaceHost runs on the main thread. It presents SDR only.
 func newSurfaceHost(w *mygo.Window, _ bool) (*surfaceHost, error) {
+	h := &surfaceHost{}
 	surf, err := gpusurface.New(gpusurface.Options{
 		Window: w.NativeHandle(),
-		// Picture mode: a new frame redraws the window, whose stream view
-		// takes it.
-		Redraw: func() { w.Update(func() {}) },
+		// Picture mode: a new frame goes into the bitmap on the main
+		// thread, which repaints the images showing it.
+		Redraw: func() {
+			w.Update(func() {
+				if h.surf != nil {
+					h.surf.Refresh()
+				}
+			})
+		},
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &surfaceHost{surf: surf}, nil
+	h.surf = surf
+	return h, nil
 }
 
 // fit has the surface read the content's new place. Main thread.
@@ -51,7 +59,8 @@ func (h *surfaceHost) picture() {
 		return
 	}
 	h.surf.Refresh()
-	mui.Image(b).Fit(mui.Contain).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(s.RGBA(0, 0, 0, 1))).IgnoreInput(true)
+	mui.Image(b).Fit(mui.Contain).IgnoreInput(true).
+		Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(s.RGBA(0, 0, 0, 1)))
 }
 
 // localEncoders lists the GPUs with an encoder backend, by name.
