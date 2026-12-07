@@ -1,21 +1,48 @@
 # Planck patches to MyGo
 
-Vendored from `github.com/egoist/mygo` **v0.10.0** (commit
-`ebde9399baf2734b3361856a53f4036859973d1d`, MIT). Planck's `go.mod` replaces
-the module with this directory.
+Vendored from `github.com/egoist/mygo` **v1.0.0-beta.4** (commit
+`12323e4996822ab48ca39cf56a5913c7936841aa`, MIT). Planck's `go.mod` replaces
+the module with this directory. It was on v0.10.0 (`ebde939`) before.
 
 ## Left out of the vendored copy
 
-Not part of the Go library, and not needed to build it: `website`, `docs`,
-`docs-zh`, `examples`, `benchmarks` (Rust and egui comparisons), `packages`,
-`plugins`, `scripts`, `native/internal/roundtrip`, `.github`, `.claude`, and
-the Bun files (`bun.lock`, `package.json`, `tsconfig.json`, `.bun-version`,
-`mise.toml`). Only tests import `plugins` (`internal/e2e`,
-`internal/nativegen`), so those tests do not build here. Nothing else changed.
+Not part of the Go library, and not needed to build it: `website`,
+`examples`, `benchmarks` (Rust and egui comparisons), `packages`, `plugins`,
+`scripts`, `native/internal/roundtrip`, `.github`, `.claude`, the Bun files
+(`bun.lock`, `package.json`, `tsconfig.json`, `.bun-version`, `mise.toml`),
+and the test binaries beta.4 commits by mistake (`mygo.test`, `ui.test`,
+`text.test`, 63 MB). Of `docs` only `docs/ui` is kept (the 1.0 migration
+guide, and `performance.md`, which `ui`'s `TestStyleCostTable` reads), and
+of `docs-zh` only `docs-zh/ui/performance.md`, for the same test. Only tests
+import `plugins` (`internal/e2e`, `internal/nativegen`), so those tests do
+not build here. Nothing else is left out.
+
+## Changes to upstream `ui`
+
+MyGo has no way to read the keys held by their position on the keyboard
+(both sides of a modifier, keys `Key` has no name for), which the stream's
+input forwarding needs. Planck adds `Context.CodesDown`:
+
+| File | What |
+|---|---|
+| `ui/codes_held.go` | New file. `(*Context).CodesDown() []KeyCode`, built as upstream builds `KeysDown` (`inputmore.go`): a `*Signal[[]KeyCode]` made on first read, following `KeyPressed`, `RawKeyPressed`, `KeyReleased`, `RawKeyReleased` and `SurfaceBlur` through `engine.watch`. Each change is set in a handler of its own (`engine.handle`), so effects reading it run once per event: a key pressed and let go of before the next frame is seen held, then let go of. After an event of a modifier key whose class the event's modifiers no longer hold, both sides of it are let go of (Windows sends no release of the first Shift let go of while both are down). |
+| `ui/codes_held_test.go` | New file. Both sides of the modifiers, keys with no `Key` name (keypad Enter, F13), the lost Shift release, a tap with no frame between press and release, a repeat, and the window losing the keyboard. |
+| `ui/inputmore.go` | One line: the `codes` field of `inputState`. |
+
+On v0.10.0 the same API was a patch to the immediate-mode engine
+(`ui/runtime.go`, `ui/input.go`, and the generated `ui/api_gen.go`, by hand),
+with up/seen bookkeeping so a frame read a tap shorter than a frame. beta.4
+has none of those files; a signal flushed per event gives the same
+guarantee to the effects that read it. One difference: the keys are known
+from the first read on, as `KeysDown`'s are, not from the window's start.
+
+The v0.10.0 tree also carried a hand edit of `ui/api_gen.go`'s doc of the
+menus' aim grace; beta.4 documents it itself (`ui/bases_popup.go`,
+`menuAimGrace`), so it is gone.
 
 ## Additions
 
-Every Planck change is a new file. No upstream file is modified.
+Every other Planck change is a new file.
 
 | File | What |
 |---|---|
@@ -62,7 +89,7 @@ Linux (Wave 1 client) added:
 |---|---|
 | `gpusurface/gpusurface.go` | `Options.Redraw`: in picture mode, called after each frame so the window draws it. |
 | `gpusurface/gpusurface_other.go`, `gpusurface/direct_stub.go` | Build tags leave out `linux && !android && (amd64 \|\| arm64)`, which has its own files. |
-| `gpusurface/gtk_linux.go` | GTK 3 / GDK through purego: `NativeOf(GtkWindow*)` finds the backend (Wayland `wl_display`/`wl_surface`/`wl_seat`, or X11 `Display*`/XID), the toplevel `GdkWindow`, the widget MyGo draws into (a `GtkGLArea` when MyGo runs on the GPU) with its place and scale, and `EventWindow`, the input-only `GdkWindow` MyGo sets its cursors on. |
+| `gpusurface/gtk_linux.go` | GTK 4 / GDK 4 through purego (`libgtk-4.so.1`; it never loads GTK 3, whose types clash with GTK 4's in one process): `NativeOf(GtkWindow*)` finds the backend (Wayland `wl_display`/`wl_surface`/`wl_seat`, or X11 `Display*`/XID), the toplevel `GdkSurface`, and `Area`, the `MyGoWidget` MyGo draws into, with its place in the surface (`gtk_native_get_surface_transform` plus `gtk_widget_compute_point`, as MyGo's `contentInSurface` does) and scale. GTK 4 sets cursors on widgets: one set on `Area` (`gtk_widget_set_cursor`) wins over MyGo's, on the widget around it. Until beta.4 this was GTK 3 (`GdkWindow`, `GtkGLArea`, an `EventWindow`). |
 | `gpusurface/gpusurface_linux.go` | `Surface` on Linux. `Present` takes a `*DMABuf`, a fixed-layout frame descriptor (fourcc, modifier, planes, DMA-BUF fds, offsets, pitches, optional CPU plane pointers, memfd flag, serial) that Planck's `capture.DMABuf` mirrors. Wayland gets a subsurface; anything else (X11, or a compositor without `wl_subcompositor`) gets picture mode. `Accepts(fourcc, modifier)`, `Wayland()`, `Layout()`, `Size()`, `Scale()`, `OnPresented`, `PresentTagged`. Direct mode, the overlay calls and `ScreenSize` are no-ops or `ErrUnsupported` here: the MyGo window draws the HUD itself. |
 | `gpusurface/wayland_linux.go` | Desync `wl_subsurface`s placed below MyGo's surface: a black backdrop over the content area and the video fitted in it (`FitRect`), both scaled by `wp_viewporter`. Without `wl_subcompositor` or `wp_viewporter` the surface uses picture mode. Frames go as `zwp_linux_dmabuf_v1` buffers when the compositor lists their fourcc/modifier, else as `wl_shm` buffers (importing eligible memfd-backed XRGB8888 frames directly, or converting NV12/P010 to XRGB8888, BT.709, into a memfd pool). `wp_presentation` feedback gives `Timings.Presented`, converted from the compositor's clock to `Now`'s. Every object is on a private event queue (`wl.Queue`), so GTK keeps its own dispatch. |
 | `gpusurface/picture_linux.go` | Picture mode: three NV12 buffers swapped as the overlay's rects are; `Bitmap()` and `Refresh()` show the newest frame through MyGo's `Bitmap.UpdateYUV`, under the UI. P010 shows its 8 high bits. It needs the frame's planes in memory (`DMABuf.CPU`), so it runs on X11, Xvfb, WSLg and software rendering. |
@@ -104,7 +131,9 @@ Display phase lock (macOS GPU end times) added:
 
 1. `gpusurface` as is, behind its own package so apps that do not import it
    pay nothing (MyGo's "apps pay only for what they use" rule).
-2. Open questions for upstream:
+2. `Context.CodesDown`, beside `KeysDown`: the whole patch to `ui` is one
+   new file and one field.
+3. Open questions for upstream:
    - On Windows the surface needs an HWND with no swap chain, or `Composite`
      to sit under a MyGo native-UI window's own target. Its caller finds the
      `MyGoSurface` child by class name; upstream could expose the content
