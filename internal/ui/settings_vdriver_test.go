@@ -31,7 +31,7 @@ func TestVirtualAudioStatusLine(t *testing.T) {
 	}
 
 	choose(t, tt, "Virtual mic sink", "Off")
-	if _, ok := tt.Access("Virtual audio status"); ok || tt.HasText(hint) {
+	if _, ok := tt.AccessNamed("Virtual audio status"); ok || tt.HasText(hint) {
 		t.Fatalf("status shown with the microphone off: %q", tt.Texts())
 	}
 }

@@ -21,7 +21,7 @@ func TestHostingTooltipShowsOnce(t *testing.T) {
 	if !ok {
 		t.Fatalf("no %q button", name)
 	}
-	tt.Move(r.X+r.W/2, r.Y+r.H/2)
+	tt.MoveTo(mui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
 	tt.Advance(2 * time.Second)
 	tt.Frame()
 	snapshot(t, tt, "hosting-tooltip")
@@ -96,6 +96,7 @@ type railGeometry struct {
 func measureRail(t *testing.T, a *App, tt *mui.Tester, s railScreen) railGeometry {
 	t.Helper()
 	a.screen = s.screen
+	a.bump()
 	a.Notify()
 	tt.Frame()
 	snapshot(t, tt, "rail-"+s.name)
@@ -169,6 +170,7 @@ func TestRailHostsAlignsWithFirstRow(t *testing.T) {
 		}
 	}
 	a.screen = ScreenHosts
+	a.bump()
 	a.Notify()
 	tt.Frame()
 	in, ok := tt.Find("Connect")
@@ -197,6 +199,7 @@ func TestSettingsHeaderStaysOneLineAtMinimumWindow(t *testing.T) {
 			a.goos = goos
 			tt := mui.NewTester(a.View, 960, 600)
 			a.screen, a.set.cat = ScreenSettings, cat
+			a.bump()
 			a.Notify()
 			tt.Frame()
 			snapshot(t, tt, "minimum-"+goos+"-"+strings.NewReplacer(" ", "", "&", "").Replace(categoryNames[cat]))

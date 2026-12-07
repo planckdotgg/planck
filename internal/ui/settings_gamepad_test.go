@@ -133,7 +133,7 @@ func TestGamepadPreview(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"A pressed", "← pressed", "B released", "Left stick X +100 %, Y +0 %", "Right stick X +0 %, Y -50 %", "LT 100 %", "RT 0 %"} {
-		if _, ok := tt.Access(name); !ok {
+		if _, ok := tt.AccessNamed(name); !ok {
 			t.Fatalf("no %q in the live state", name)
 		}
 	}
@@ -184,7 +184,7 @@ func clickSlider(t *testing.T, tt *mui.Tester, name string) {
 		t.Fatalf("no %q slider", name)
 	}
 	r := info.Bounds
-	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+	tt.ClickAt(mui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
 	tt.Frame()
 }
 
@@ -260,7 +260,7 @@ func TestGamepadHosting(t *testing.T) {
 	if got := f.HostGamepadSlots(); got[0].Pad != 1 || got[1].Pad != 0 {
 		t.Fatalf("slots after move: %+v", got)
 	}
-	if info, ok := tt.Access("Move slot 1 up"); !ok || !info.Disabled {
+	if info, ok := tt.AccessNamed("Move slot 1 up"); !ok || !info.Disabled {
 		t.Fatalf("slot 1 can move up: %+v", info)
 	}
 	clickScrolled(t, tt, "Reset slots")
@@ -300,7 +300,7 @@ func TestGamepadSearch(t *testing.T) {
 	}
 	f := gamepadFake()
 	a, tt := settingsOn(t, f, catGeneral, "darwin")
-	a.set.query = "vigembus"
+	a.set.query.Set("vigembus")
 	tt.Frame()
 	if !tt.HasText("Virtual gamepad driver") {
 		t.Fatalf("search page: %q", tt.Texts())

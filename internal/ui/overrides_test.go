@@ -13,6 +13,7 @@ func settingsTester(t *testing.T, f *fakeBackend) (*App, *mui.Tester) {
 	t.Helper()
 	a, tt := newTester(t, f)
 	a.screen, a.set.cat = ScreenSettings, catVideo
+	a.bump()
 	tt.Frame()
 	return a, tt
 }
@@ -24,8 +25,17 @@ func choose(t *testing.T, tt *mui.Tester, name, option string) {
 	if !ok {
 		t.Fatalf("no %s dropdown: %q", name, tt.Texts())
 	}
-	tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+	tt.ClickAt(mui.Point{X: info.Bounds.X + info.Bounds.W/2, Y: info.Bounds.Y + info.Bounds.H/2})
 	tt.Frame()
+	// A long list scrolls in its popup, under the trigger.
+	in := mui.Point{X: info.Bounds.X + info.Bounds.W/2, Y: info.Bounds.Y + info.Bounds.H + 40}
+	for range 20 {
+		o, ok := tt.AccessNamed(option)
+		if !ok || o.Bounds.H >= 20 && o.Bounds.Y >= 0 && o.Bounds.Y+o.Bounds.H <= testHeight-8 {
+			break
+		}
+		tt.Scroll(in, 0, 84)
+	}
 	click(t, tt, option)
 }
 
@@ -35,7 +45,7 @@ func TestOverrideKnobsAllHosts(t *testing.T) {
 	f := newFake()
 	_, tt := settingsTester(t, f)
 	for _, k := range []knob{knobCodec, knobChroma, knobBitDepth, knobFPS, knobVDD, knobSlices, knobSplit, knobDirect, knobVSync} {
-		if info, ok := tt.Access(k.title + ": Auto"); !ok || !info.Checked {
+		if info, ok := tt.AccessNamed(k.title + ": Auto"); !ok || !info.Checked {
 			t.Errorf("%s: Auto not chosen at first (%+v, %v)", k.title, info, ok)
 		}
 	}
@@ -47,7 +57,7 @@ func TestOverrideKnobsAllHosts(t *testing.T) {
 		clickScrolled(t, tt, name)
 	}
 	click(t, tt, "Network")
-	if info, ok := tt.Access("Route: Auto"); !ok || !info.Checked {
+	if info, ok := tt.AccessNamed("Route: Auto"); !ok || !info.Checked {
 		t.Errorf("Route: Auto not chosen at first (%+v, %v)", info, ok)
 	}
 	click(t, tt, "Route: LAN")
@@ -61,7 +71,7 @@ func TestOverrideKnobsAllHosts(t *testing.T) {
 	if len(f.overrides) != 1 {
 		t.Fatalf("saved for hosts too: %v", f.overrides)
 	}
-	if info, ok := tt.Access("Codec: PyroWave"); !ok || !info.Checked {
+	if info, ok := tt.AccessNamed("Codec: PyroWave"); !ok || !info.Checked {
 		t.Fatalf("PyroWave not shown chosen after the save")
 	}
 	clickScrolled(t, tt, "Bitrate: Auto")
@@ -110,7 +120,7 @@ func typeInto(t *testing.T, tt *mui.Tester, field, text string) {
 	}
 	scrollTo(t, tt, field)
 	info, _ = tt.AccessByRole(mui.RoleTextField, field)
-	tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+	tt.ClickAt(mui.Point{X: info.Bounds.X + info.Bounds.W/2, Y: info.Bounds.Y + info.Bounds.H/2})
 	tt.Frame()
 	for range len(info.Value) + 2 {
 		tt.Key(0, mui.KeyBackspace)
@@ -155,14 +165,14 @@ func TestOverrideHostCardOpensScope(t *testing.T) {
 	f := newFake()
 	f.hosts = sampleHosts()
 	a, tt := newTester(t, f)
-	if _, ok := tt.Access("Stream settings for cabin-pc"); ok {
+	if _, ok := tt.AccessNamed("Stream settings for cabin-pc"); ok {
 		t.Fatal("an unpaired host's card offers stream settings")
 	}
 	click(t, tt, "Stream settings for studio-mac")
 	if a.screen != ScreenSettings {
 		t.Fatalf("screen %v", a.screen)
 	}
-	if info, ok := tt.Access("Stream format for: studio-mac"); !ok || !info.Checked {
+	if info, ok := tt.AccessNamed("Stream format for: studio-mac"); !ok || !info.Checked {
 		t.Fatalf("studio-mac's scope not chosen: %q", tt.Texts())
 	}
 	click(t, tt, "Chroma: 4:2:0")

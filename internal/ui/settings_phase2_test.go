@@ -14,6 +14,7 @@ func settingsOn(t *testing.T, f *fakeBackend, cat settingsCategory, goos string)
 	a, tt := newTester(t, f)
 	a.goos = goos
 	a.screen, a.set.cat = ScreenSettings, cat
+	a.bump()
 	tt.Frame()
 	return a, tt
 }
@@ -38,7 +39,7 @@ func press(tt *mui.Tester, mods mui.Modifiers, key mui.Key) {
 func TestHotkeyCapture(t *testing.T) {
 	f := newFake()
 	a, tt := settingsOn(t, f, catInput, "darwin")
-	if _, ok := tt.Access("Reset Metrics window"); ok {
+	if _, ok := tt.AccessNamed("Reset Metrics window"); ok {
 		t.Fatal("Reset shows for a hotkey on its default")
 	}
 	click(t, tt, "Shortcut for Metrics window")
@@ -69,7 +70,7 @@ func TestHotkeyCapture(t *testing.T) {
 	if got := chordFor(f, HotkeyMicrophone); got != "" {
 		t.Fatalf("Backspace left microphone on %q", got)
 	}
-	if info, ok := tt.Access("Shortcut for Microphone"); !ok || info.Description != "Not set" {
+	if info, ok := tt.AccessNamed("Shortcut for Microphone"); !ok || info.Description != "Not set" {
 		t.Fatalf("unbound pill: %+v", info)
 	}
 	snapshot(t, tt, "settings-hotkeys")
@@ -240,7 +241,7 @@ func TestExcludeApps(t *testing.T) {
 		t.Fatalf("after remove: %q", got)
 	}
 	clickScrolled(t, tt, "Add an app to leave out")
-	if _, ok := tt.Access("Leave out Discord"); ok {
+	if _, ok := tt.AccessNamed("Leave out Discord"); ok {
 		t.Fatal("offers an app already left out")
 	}
 	clickScrolled(t, tt, "Leave out Slack")
@@ -283,7 +284,7 @@ func TestHostSessionSettings(t *testing.T) {
 
 	f.set(func(f *fakeBackend) { f.hosting.Client = "" })
 	tt.Frame()
-	if _, ok := tt.Access("Kick iPad Pro"); ok || !tt.HasText("No device is streaming from this PC.") {
+	if _, ok := tt.AccessNamed("Kick iPad Pro"); ok || !tt.HasText("No device is streaming from this PC.") {
 		t.Fatalf("Kick shown with no client: %q", tt.Texts())
 	}
 }
@@ -335,7 +336,7 @@ func TestSettingsSearchPhase2(t *testing.T) {
 			if !navCount(t, tt, c.cat) {
 				t.Errorf("%q finds nothing in %s", c.query, categoryNames[c.cat])
 			}
-			if _, ok := tt.Access(c.text); !ok && !tt.HasText(c.text) {
+			if _, ok := tt.AccessNamed(c.text); !ok && !tt.HasText(c.text) {
 				t.Errorf("%q does not show %q: %q", c.query, c.text, tt.Texts())
 			}
 		})

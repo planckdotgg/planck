@@ -10,6 +10,7 @@ func TestSettingsInputTrace(t *testing.T) {
 	f.trace = InputTraceStatus{Dir: "/cfg/planck/logs", File: "/cfg/planck/logs/input-trace-client-20261127-160000.jsonl"}
 	a, tt := newTester(t, f)
 	a.screen = ScreenSettings
+	a.bump()
 	tt.Frame()
 	if !tt.HasText(inputTraceHelp) || !tt.HasText("DIAGNOSTICS") {
 		t.Fatalf("General has no input trace; texts %q", tt.Texts())
@@ -56,7 +57,7 @@ func TestStreamMenuWithoutInputTrace(t *testing.T) {
 		if tt.HasText(inputTraceTitle) || tt.HasText("Copy path") {
 			t.Fatalf("the stream menu shows the input trace: %q", tt.Texts())
 		}
-		info, ok := tt.Access("Stream controls menu")
+		info, ok := tt.AccessNamed("Stream controls menu")
 		if !ok {
 			t.Fatal("no stream menu")
 		}

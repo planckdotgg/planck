@@ -82,7 +82,7 @@ func TestHostsListAndConnect(t *testing.T) {
 		return a.connecting == ""
 	})
 	tt.Frame()
-	if _, ok := tt.Access("Stream controls"); !ok {
+	if _, ok := tt.AccessNamed("Stream controls"); !ok {
 		t.Fatalf("overlay button missing after connect: %q", tt.Texts())
 	}
 }
@@ -167,8 +167,8 @@ func TestPairingRequiredOpensPanel(t *testing.T) {
 	click(t, tt, "PIN")
 	tt.Type("48a12-07x9")
 	tt.Frame()
-	if a.pin != "481207" {
-		t.Fatalf("pin = %q", a.pin)
+	if a.pin.Peek() != "481207" {
+		t.Fatalf("pin = %q", a.pin.Peek())
 	}
 	click(t, tt, "Pair & connect")
 	tt.Frame()
@@ -180,7 +180,7 @@ func TestPairingRequiredOpensPanel(t *testing.T) {
 	}
 	click(t, tt, "They match on both screens")
 	click(t, tt, "Pair & connect")
-	eventually(t, tt, func() bool { _, ok := tt.Access("PIN"); return !ok })
+	eventually(t, tt, func() bool { _, ok := tt.AccessNamed("PIN"); return !ok })
 	f.mu.Lock()
 	pins := slices.Clone(f.pins)
 	f.mu.Unlock()
@@ -199,7 +199,7 @@ func TestPairShortPINNotSubmitted(t *testing.T) {
 	click(t, tt, "PIN")
 	tt.Type("123")
 	tt.Frame()
-	if info, ok := tt.Access("Pair & connect"); !ok || !info.Disabled {
+	if info, ok := tt.AccessNamed("Pair & connect"); !ok || !info.Disabled {
 		t.Fatalf("Pair & connect not disabled with three digits: %+v %v", info, ok)
 	}
 	tt.Key(0, mui.KeyEnter)
@@ -223,8 +223,8 @@ func TestPairWrongCodeClears(t *testing.T) {
 		f.pair.Status, f.pair.Error = PairFailed, "The host did not accept that PIN."
 	})
 	tt.Frame()
-	if a.pin != "" || !tt.HasText("The host did not accept that PIN.") {
-		t.Fatalf("pin %q after a refusal: %q", a.pin, tt.Texts())
+	if a.pin.Peek() != "" || !tt.HasText("The host did not accept that PIN.") {
+		t.Fatalf("pin %q after a refusal: %q", a.pin.Peek(), tt.Texts())
 	}
 	click(t, tt, "Cancel")
 	f.mu.Lock()
@@ -242,7 +242,7 @@ func TestTailnetTrust(t *testing.T) {
 	f.tailnet = TailnetStatus{Running: true, User: "watzon@github"}
 	f.pair = PairState{Status: PairPending, HostName: "studio-mac", TailscaleSameUser: true, Fingerprint: "7b4d00000000c219"}
 	_, tt := newTester(t, f)
-	if _, ok := tt.Access("PIN"); ok || tt.HasText("Host fingerprint · SHA-256") {
+	if _, ok := tt.AccessNamed("PIN"); ok || tt.HasText("Host fingerprint · SHA-256") {
 		t.Fatal("same-user tailnet peer asked for a code or a fingerprint check")
 	}
 	for _, s := range []string{"your tailnet · no code", "watzon@github · fp 7B4D…C219"} {
@@ -316,6 +316,7 @@ func TestSettingsSave(t *testing.T) {
 	f.encoders = []EncoderInfo{{GPU: "GeForce RTX 4080", API: "NVENC", EncodeMs: 1.34}, {GPU: "UHD Graphics 770", API: "oneVPL"}}
 	a, tt := newTester(t, f)
 	a.screen, a.set.cat = ScreenSettings, catHost
+	a.bump()
 	tt.Frame()
 	if !tt.HasText("1.3 ms") {
 		t.Fatalf("encoder reading missing: %q", tt.Texts())
@@ -351,6 +352,7 @@ func TestSettingsNoSaveWithoutChange(t *testing.T) {
 	f := newFake()
 	a, tt := newTester(t, f)
 	a.screen = ScreenSettings
+	a.bump()
 	for cat := range numCategories {
 		a.set.cat = cat
 		tt.Frame()
@@ -384,7 +386,7 @@ func TestBackendNotifyAfterFirstFrame(t *testing.T) {
 	// a frame pending.
 	f.hosts = sampleHosts()[1:2]
 	a, tt := newTester(t, f)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("a still host grid asks for frames")
 	}
 	f.mu.Lock()
@@ -395,7 +397,7 @@ func TestBackendNotifyAfterFirstFrame(t *testing.T) {
 	}
 	f.set(func(f *fakeBackend) { f.hosts = sampleHosts()[:1] })
 	notify()
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Fatal("backend change did not ask for a frame")
 	}
 	tt.Frame()
@@ -418,8 +420,8 @@ func TestPairedButStreamFailed(t *testing.T) {
 	tt.Frame()
 	click(t, tt, "Pair & connect")
 	eventually(t, tt, func() bool { return tt.HasText("Could not connect: session: video sink: no window") })
-	if a.screen != ScreenHosts || a.pin != "" {
-		t.Fatalf("screen %v, pin %q after pairing then failing to stream", a.screen, a.pin)
+	if a.screen != ScreenHosts || a.pin.Peek() != "" {
+		t.Fatalf("screen %v, pin %q after pairing then failing to stream", a.screen, a.pin.Peek())
 	}
 }
 
@@ -430,6 +432,7 @@ func TestStreamEndShowsHosts(t *testing.T) {
 	f.pair = PairState{Status: PairPaired, HostName: "bigboi"}
 	a, tt := newTester(t, f)
 	a.screen = ScreenStatistics
+	a.bump()
 	f.set(func(f *fakeBackend) { f.tel = sampleTelemetry() })
 	tt.Frame()
 	f.set(func(f *fakeBackend) { f.tel = Telemetry{} })

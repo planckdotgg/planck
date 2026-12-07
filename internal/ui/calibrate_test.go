@@ -18,7 +18,7 @@ func calHosts() []HostInfo {
 }
 
 func (f *fakeBackend) setCal(fn func(s *CalibrationState)) {
-	defer f.lock()()
+	defer f.mut()()
 	fn(&f.cal.state)
 }
 
@@ -133,11 +133,9 @@ func TestCalibrateHostCardStatusAndStreaming(t *testing.T) {
 	}
 	snapshot(t, tt, "calibrate-card-tuned")
 
-	f.mu.Lock()
-	f.hosts[0].Connected = true
-	f.mu.Unlock()
+	f.set(func(f *fakeBackend) { f.hosts[0].Connected = true })
 	tt.Frame()
-	info, ok := tt.Access("Auto-tune bigboi, end the stream first")
+	info, ok := tt.AccessNamed("Auto-tune bigboi, end the stream first")
 	if !ok || !info.Disabled {
 		t.Fatalf("streaming card: access %+v ok %v, texts %q", info, ok, tt.Texts())
 	}
@@ -185,10 +183,10 @@ func TestCalibrateLivePhases(t *testing.T) {
 			t.Errorf("network phase missing %q: %q", s, tt.Texts())
 		}
 	}
-	if info, ok := tt.Access("Phase Network, active"); !ok || info.Name == "" {
+	if info, ok := tt.AccessNamed("Phase Network, active"); !ok || info.Name == "" {
 		t.Error("network phase not the active step")
 	}
-	if _, ok := tt.Access("Phase Codec, pending"); !ok {
+	if _, ok := tt.AccessNamed("Phase Codec, pending"); !ok {
 		t.Error("codec phase not pending")
 	}
 	snapshot(t, tt, "calibrate-running-network")
@@ -203,7 +201,7 @@ func TestCalibrateLivePhases(t *testing.T) {
 			t.Errorf("codec phase missing %q: %q", s, tt.Texts())
 		}
 	}
-	if _, ok := tt.Access("Phase Network, done"); !ok {
+	if _, ok := tt.AccessNamed("Phase Network, done"); !ok {
 		t.Error("network phase not done")
 	}
 	snapshot(t, tt, "calibrate-running-codec")
@@ -255,7 +253,7 @@ func TestCalibrateFinishedAndApply(t *testing.T) {
 			t.Errorf("finished missing %q: %q", s, tt.Texts())
 		}
 	}
-	if _, ok := tt.Access("Warning: The stream window is composited: switch to full screen to scan out directly."); !ok {
+	if _, ok := tt.AccessNamed("Warning: The stream window is composited: switch to full screen to scan out directly."); !ok {
 		t.Error("warning callout not exposed")
 	}
 	snapshot(t, tt, "calibrate-finished")
@@ -367,7 +365,7 @@ func TestCalibrateLatencyLabels(t *testing.T) {
 	_, tt := startFromCard(t, f)
 	finishCal(f)
 	tt.Frame()
-	if _, ok := tt.Access("After 6.5 milliseconds to glass"); !ok || !tt.HasText("p50 to glass: from the host’s capture to the picture on this screen.") {
+	if _, ok := tt.AccessNamed("After 6.5 milliseconds to glass"); !ok || !tt.HasText("p50 to glass: from the host’s capture to the picture on this screen.") {
 		t.Errorf("measured result not labelled to glass: %q", tt.Texts())
 	}
 	for _, st := range []CalibrationDisplayStatus{CalibrationDisplaySkipped, CalibrationDisplayUnavailable} {
@@ -375,7 +373,7 @@ func TestCalibrateLatencyLabels(t *testing.T) {
 		res.Display = CalibrationDisplay{Status: st}
 		f.setCal(func(s *CalibrationState) { s.Result = res })
 		tt.Frame()
-		if _, ok := tt.Access("After 6.5 milliseconds capture to decode"); !ok || tt.HasText("p50 to glass: from the host’s capture to the picture on this screen.") ||
+		if _, ok := tt.AccessNamed("After 6.5 milliseconds capture to decode"); !ok || tt.HasText("p50 to glass: from the host’s capture to the picture on this screen.") ||
 			!tt.HasText("p50 capture to decode: from the host’s capture to the decoded picture. The display phase did not measure the time to glass.") {
 			t.Errorf("display %s: result not labelled capture to decode: %q", st, tt.Texts())
 		}

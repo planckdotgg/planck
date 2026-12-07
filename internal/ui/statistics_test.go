@@ -13,6 +13,7 @@ func statsTester(t *testing.T, f *fakeBackend) (*App, *mui.Tester) {
 	t.Helper()
 	a, tt := newTester(t, f)
 	a.screen = ScreenStatistics
+	a.bump()
 	tt.Frame()
 	return a, tt
 }

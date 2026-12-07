@@ -14,6 +14,7 @@ func settingsAt(t *testing.T, f *fakeBackend, cat settingsCategory) (*App, *mui.
 	t.Helper()
 	a, tt := newTester(t, f)
 	a.screen, a.set.cat = ScreenSettings, cat
+	a.bump()
 	tt.Frame()
 	return a, tt
 }
@@ -53,8 +54,8 @@ func TestSettingsSearch(t *testing.T) {
 
 	tt.Key(0, mui.KeyEscape)
 	tt.Frame()
-	if a.set.query != "" || !tt.HasText("Open streams in full screen") {
-		t.Fatalf("Esc did not restore General: query %q, %q", a.set.query, tt.Texts())
+	if a.set.query.Peek() != "" || !tt.HasText("Open streams in full screen") {
+		t.Fatalf("Esc did not restore General: query %q, %q", a.set.query.Peek(), tt.Texts())
 	}
 
 	click(t, tt, "Search settings")
@@ -66,8 +67,8 @@ func TestSettingsSearch(t *testing.T) {
 	}
 	tt.Key(0, mui.KeyEnter)
 	tt.Frame()
-	if a.set.cat != catAudio || a.set.query != "" {
-		t.Fatalf("Enter opened %v with query %q, want Audio", a.set.cat, a.set.query)
+	if a.set.cat != catAudio || a.set.query.Peek() != "" {
+		t.Fatalf("Enter opened %v with query %q, want Audio", a.set.cat, a.set.query.Peek())
 	}
 
 	click(t, tt, "Search settings")
@@ -136,7 +137,7 @@ func TestSettingsHostControls(t *testing.T) {
 
 	click(t, tt, "Hosting")
 	eventually(t, tt, func() bool { return f.Hosting().On })
-	if info, ok := tt.Access("Host this " + machineWord(a.goos)); !ok || !info.Checked {
+	if info, ok := tt.AccessNamed("Host this " + machineWord(a.goos)); !ok || !info.Checked {
 		t.Fatalf("the rail's hosting button does not show hosting: %+v", info)
 	}
 	snapshot(t, tt, "settings-host")
@@ -153,7 +154,7 @@ func TestSettingsRevoke(t *testing.T) {
 	if !tt.HasText("3C9A…22F1") {
 		t.Fatalf("fingerprint missing: %q", tt.Texts())
 	}
-	if _, ok := tt.Access("trusted through your tailnet"); !ok {
+	if _, ok := tt.AccessNamed("trusted through your tailnet"); !ok {
 		t.Fatal("tailnet-trusted device has no shield")
 	}
 	clickScrolled(t, tt, "Revoke iPad Pro")
@@ -188,7 +189,7 @@ func TestSettingsVideoSetByHost(t *testing.T) {
 	if tt.HasText("Set by host") {
 		t.Fatal("All hosts shows a host's policy")
 	}
-	if _, ok := tt.Access("Bitrate: Manual"); !ok {
+	if _, ok := tt.AccessNamed("Bitrate: Manual"); !ok {
 		t.Fatal("All hosts has no bitrate control")
 	}
 	click(t, tt, "Stream format for: bigboi")
@@ -196,12 +197,12 @@ func TestSettingsVideoSetByHost(t *testing.T) {
 		t.Fatalf("no Set by host: %q", tt.Texts())
 	}
 	for _, name := range []string{"Bitrate: 150 Mbps, set by host", "Codec: HEVC, set by host", "Chroma: 4:2:0, set by host"} {
-		if _, ok := tt.Access(name); !ok {
+		if _, ok := tt.AccessNamed(name); !ok {
 			t.Errorf("no %q", name)
 		}
 	}
 	for _, name := range []string{"Bitrate: Manual", "Codec: AV1", "Chroma: 4:4:4"} {
-		if _, ok := tt.Access(name); ok {
+		if _, ok := tt.AccessNamed(name); ok {
 			t.Errorf("%q still offered under the host's policy", name)
 		}
 	}

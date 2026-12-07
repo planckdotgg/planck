@@ -430,7 +430,7 @@ func clickScrolled(t *testing.T, tt *mui.Tester, name string) {
 func scrollTo(t *testing.T, tt *mui.Tester, name string) {
 	t.Helper()
 	for range 20 {
-		info, ok := tt.Access(name)
+		info, ok := tt.AccessNamed(name)
 		if !ok {
 			t.Fatalf("no element named %q: %q", name, tt.Texts())
 		}
@@ -438,11 +438,14 @@ func scrollTo(t *testing.T, tt *mui.Tester, name string) {
 		if !info.Offscreen && r.Y >= 0 && r.Y+r.H <= testHeight {
 			return
 		}
-		tt.Scroll(testWidth/2, testHeight/2, 0, r.Y-testHeight/2)
+		tt.Scroll(mui.Point{X: testWidth / 2, Y: testHeight / 2}, 0, r.Y-testHeight/2)
 		tt.Frame()
 	}
 	t.Fatalf("%q did not scroll into the window", name)
 }
+
+// testerEpoch is where a Tester's clock starts.
+var testerEpoch = time.Unix(1_000_000, 0)
 
 // liveSample is a live stream's statistics, as the design's live page.
 func liveSample() SessionStats {
@@ -451,7 +454,7 @@ func liveSample() SessionStats {
 		ft[i] = 8.33 + float64(i%5-2)*0.2
 	}
 	ft[40] = 11.1
-	return SessionStats{Live: true, HostName: "bigboi", HostID: "h-bigboi", Started: time.Now().Add(-42 * time.Minute),
+	return SessionStats{Live: true, HostName: "bigboi", HostID: "h-bigboi", Started: testerEpoch.Add(-42 * time.Minute),
 		Capture: StageStat{P50: 1.6}, Encode: StageStat{P50: 1.41}, Network: StageStat{P50: 0.5}, Decode: StageStat{P50: 0.87},
 		Present: StageStat{P50: 4.02}, Total: StageStat{P50: 8.4, P99: 11.2},
 		FrameTimesMs: ft, FPS: 120, TargetFPS: 120, FramesReceived: 302400, FramesDropped: 0, FramesLost: 1, Keyframes: 14,

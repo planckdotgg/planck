@@ -579,10 +579,12 @@ func dropdown[T comparable](name string, get func() T, set func(T), values []T, 
 		mui.Icon(theme.IconChevron).Style(style.Width(12), style.Height(12), style.TextColor(theme.RoleText3))
 	})
 	sel.Popup(func(panel mui.Element) {
+		// A list taller than the room beside the trigger scrolls.
 		panel.Style(style.Padding(4), style.Radius(theme.RadiusSm), style.Background(theme.RoleRaised), style.BorderWidth(1),
-			style.BorderColor(theme.RoleBorderStrong), style.Shadow(style.BoxShadow{Y: 16, Blur: 40, Color: theme.FloatShadow}))
+			style.BorderColor(theme.RoleBorderStrong), style.Shadow(style.BoxShadow{Y: 16, Blur: 40, Color: theme.FloatShadow}),
+			style.Overflow(style.Scroll))
 		for i, val := range values {
-			sel.Item(val).Label(labels[i]).Style(style.Height(28), style.PaddingX(10), style.Direction(style.Horizontal),
+			sel.Item(val).Label(labels[i]).Style(style.Height(28), style.NoShrink(true), style.PaddingX(10), style.Direction(style.Horizontal),
 				style.Align(style.Center), style.Radius(theme.RadiusXs), style.Hover(style.Background(theme.RoleHover)),
 				style.Focused(style.Background(theme.RoleHover))).
 				Children(func() { mono(labels[i]).Style(style.FontSize(12)) })

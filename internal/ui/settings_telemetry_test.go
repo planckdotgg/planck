@@ -9,6 +9,7 @@ func TestSettingsTelemetrySwitch(t *testing.T) {
 	f.settings.UsageTelemetry = true
 	a, tt := newTester(t, f)
 	a.screen = ScreenSettings
+	a.bump()
 	tt.Frame()
 	if !tt.HasText(telemetryHelp) {
 		t.Fatalf("General has no telemetry disclosure; texts %q", tt.Texts())

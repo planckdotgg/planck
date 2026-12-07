@@ -63,10 +63,10 @@ func TestHostsGridStates(t *testing.T) {
 	}
 	// Offline: the paired host keeps a way to try its last address; the
 	// other has none.
-	if _, ok := tt.Access("Connect to old-rig"); !ok {
+	if _, ok := tt.AccessNamed("Connect to old-rig"); !ok {
 		t.Error("remembered offline host cannot reconnect")
 	}
-	if _, ok := tt.Access("Connect to guest-pc"); ok {
+	if _, ok := tt.AccessNamed("Connect to guest-pc"); ok {
 		t.Error("offline host with no address offers to connect")
 	}
 
@@ -106,7 +106,7 @@ func TestHostsGridWraps(t *testing.T) {
 	f := newFake()
 	f.hosts = gridHosts()
 	_, tt := newTester(t, f)
-	tt.SetSize(1000, 800)
+	tt.Resize(1000, 800)
 	tt.Frame()
 	a, _ := tt.Find("Rename bigboi")
 	b, _ := tt.Find("Rename laptop")
@@ -128,8 +128,8 @@ func TestHostsEmptyQuickConnectLink(t *testing.T) {
 	tt.Frame()
 	tt.Type("10.0.0.9")
 	tt.Frame()
-	if a.quickConnect != "10.0.0.9" {
-		t.Fatalf("quick connect = %q: the link did not focus it", a.quickConnect)
+	if a.quickConnect.Peek() != "10.0.0.9" {
+		t.Fatalf("quick connect = %q: the link did not focus it", a.quickConnect.Peek())
 	}
 }
 
@@ -144,8 +144,8 @@ func TestRenameSave(t *testing.T) {
 	f.hosts = gridHosts()
 	a, tt := newTester(t, f)
 	click(t, tt, "Rename laptop")
-	if !tt.HasText("Local name") || a.renameText != "laptop" {
-		t.Fatalf("rename not open with the name: %q, %q", a.renameText, tt.Texts())
+	if !tt.HasText("Local name") || a.renameText.Peek() != "laptop" {
+		t.Fatalf("rename not open with the name: %q, %q", a.renameText.Peek(), tt.Texts())
 	}
 	snapshot(t, tt, "hosts-rename")
 	// The whole name is selected, so typing replaces it.
@@ -242,12 +242,13 @@ func TestSettingsHostName(t *testing.T) {
 	f := newFake()
 	a, tt := newTester(t, f)
 	a.screen, a.set.cat = ScreenSettings, catHost
+	a.bump()
 	tt.Frame()
 	field, ok := tt.AccessByRole(mui.RoleTextField, "Host name")
 	if !ok {
 		t.Fatalf("no Host name field: %q", tt.Texts())
 	}
-	tt.ClickAt(field.Bounds.X+field.Bounds.W/2, field.Bounds.Y+field.Bounds.H/2)
+	tt.ClickAt(mui.Point{X: field.Bounds.X + field.Bounds.W/2, Y: field.Bounds.Y + field.Bounds.H/2})
 	tt.Frame()
 	tt.Type(" living-room ")
 	tt.Frame()
@@ -275,7 +276,7 @@ func TestRemoveHost(t *testing.T) {
 	f.hosts = gridHosts()
 	_, tt := newTester(t, f)
 	for _, name := range []string{"Remove bigboi", "Remove cabin-pc"} {
-		if _, ok := tt.Access(name); ok {
+		if _, ok := tt.AccessNamed(name); ok {
 			t.Errorf("%q offered", name)
 		}
 	}
@@ -306,7 +307,7 @@ func TestRemoveHost(t *testing.T) {
 		t.Fatalf("removes %q", f.removes)
 	}
 	for _, name := range []string{"Rename old-rig", "Rename guest-pc"} {
-		if _, ok := tt.Access(name); ok {
+		if _, ok := tt.AccessNamed(name); ok {
 			t.Errorf("%q still listed", name)
 		}
 	}
