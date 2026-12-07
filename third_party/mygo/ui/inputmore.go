@@ -40,6 +40,7 @@ type inputState struct {
 	// the elements told of presses (OnPressOutside, OnPressInside),
 	// observing counts those observing input (ObserveInput).
 	keys         *Signal[[]Key]
+	codes        *Signal[[]KeyCode]
 	pressers     []nodeID
 	pressWatched bool
 	observing    int
