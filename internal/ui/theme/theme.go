@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/assets"
 )
@@ -95,21 +96,21 @@ func mustSVG(name string) *ui.SVG {
 }
 
 // FloatShadow is the one shadow, for things that float over content.
-var FloatShadow = ui.RGBA(0, 0, 0, 0.55)
+var FloatShadow = s.RGBA(0, 0, 0, 0.55)
 
 // Overlay chrome over live video, without backdrop blur: the alpha does
 // the blur's work.
 var (
-	HUDGlass     = ui.RGBA(14, 15, 18, 0.92)    // panels, the button hovered, the toast
-	HUDGlassIdle = ui.RGBA(14, 15, 18, 0.55)    // the button at rest
-	HUDGlassTab  = ui.RGBA(14, 15, 18, 0.82)    // the docked edge tab
-	HUDEdge      = ui.RGBA(242, 239, 234, 0.10) // hairline
-	HUDEdgeLit   = ui.RGBA(242, 239, 234, 0.18) // hovered, dragged or popped out
-	HUDDivider   = ui.RGBA(242, 239, 234, 0.08) // inside a panel
-	HUDRowHover  = ui.RGBA(242, 239, 234, 0.06) // a menu row under the pointer, an open row
-	HUDTray      = ui.RGBA(242, 239, 234, 0.04) // an inline picker tray
-	HUDTrace     = ui.RGBA(255, 122, 31, 0.55)  // the line left on the edge by a popped-out button
-	HUDDockGlow  = ui.RGBA(255, 122, 31, 0.30)  // the dock target's wash while dragging
+	HUDGlass     = s.RGBA(14, 15, 18, 0.92)    // panels, the button hovered, the toast
+	HUDGlassIdle = s.RGBA(14, 15, 18, 0.55)    // the button at rest
+	HUDGlassTab  = s.RGBA(14, 15, 18, 0.82)    // the docked edge tab
+	HUDEdge      = s.RGBA(242, 239, 234, 0.10) // hairline
+	HUDEdgeLit   = s.RGBA(242, 239, 234, 0.18) // hovered, dragged or popped out
+	HUDDivider   = s.RGBA(242, 239, 234, 0.08) // inside a panel
+	HUDRowHover  = s.RGBA(242, 239, 234, 0.06) // a menu row under the pointer, an open row
+	HUDTray      = s.RGBA(242, 239, 234, 0.04) // an inline picker tray
+	HUDTrace     = s.RGBA(255, 122, 31, 0.55)  // the line left on the edge by a popped-out button
+	HUDDockGlow  = s.RGBA(255, 122, 31, 0.30)  // the dock target's wash while dragging
 )
 
 // Planck returns the client's theme: dark only, built from the role

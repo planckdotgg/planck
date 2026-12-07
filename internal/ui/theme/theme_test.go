@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -118,7 +119,7 @@ func TestTokensMatchJSON(t *testing.T) {
 		path := strings.Split(strings.Trim(v, "{}"), ".")
 		return value(doc.Color[path[1]][path[2]])
 	}
-	roles := map[string]ui.Color{
+	roles := map[string]style.Color{
 		"ground": RoleGround, "well": RoleWell, "surface": RoleSurface, "raised": RoleRaised,
 		"hover": RoleHover, "border": RoleBorder, "border-strong": RoleBorderStrong,
 		"text": RoleText, "text-2": RoleText2, "text-3": RoleText3, "accent": RoleAccent,
@@ -133,7 +134,7 @@ func TestTokensMatchJSON(t *testing.T) {
 			continue
 		}
 		hex := resolve(value(raw))
-		if want := ui.Hex(hex); got != want {
+		if want := style.Hex(hex); got != want {
 			t.Errorf("role %q = %v, tokens.json says %s", name, got, hex)
 		}
 	}
