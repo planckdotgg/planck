@@ -25,7 +25,7 @@ type fakeGamepad struct {
 
 func (f *fakeBackend) GamepadSettings() GamepadSettings { defer f.lock()(); return f.gamepad.settings }
 func (f *fakeBackend) SetGamepadSettings(s GamepadSettings) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.gamepad.settings, f.gamepad.saves = s, f.gamepad.saves+1
 	return nil
 }
@@ -38,7 +38,7 @@ func (f *fakeBackend) padCall(name, id, arg string) {
 	f.gamepad.calls = append(f.gamepad.calls, strings.TrimSpace(name+" "+id+" "+arg))
 }
 func (f *fakeBackend) MapGamepadButton(id, target string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.padCall("map", id, target)
 	for i := range f.gamepad.pads {
 		if f.gamepad.pads[i].ID == id {
@@ -48,17 +48,17 @@ func (f *fakeBackend) MapGamepadButton(id, target string) error {
 	return nil
 }
 func (f *fakeBackend) UnmapGamepadButton(id, target string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.padCall("unmap", id, target)
 	return nil
 }
 func (f *fakeBackend) ResetGamepadMapping(id string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.padCall("reset", id, "")
 	return nil
 }
 func (f *fakeBackend) SetGamepadSDLMapping(id, sdl string) error {
-	defer f.lock()()
+	defer f.mut()()
 	if _, err := gamepad.ParseSDLMapping(sdl); err != nil {
 		return err
 	}
@@ -66,7 +66,7 @@ func (f *fakeBackend) SetGamepadSDLMapping(id, sdl string) error {
 	return nil
 }
 func (f *fakeBackend) TestGamepadRumble(id string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.padCall("rumble", id, "")
 	return nil
 }
@@ -76,12 +76,12 @@ func (f *fakeBackend) HostGamepadSlots() []HostGamepadSlot {
 	return slices.Clone(f.gamepad.slots)
 }
 func (f *fakeBackend) ResetGamepadSlots() error {
-	defer f.lock()()
+	defer f.mut()()
 	f.padCall("reset slots", "", "")
 	return nil
 }
 func (f *fakeBackend) ReorderGamepadSlot(from, to int) error {
-	defer f.lock()()
+	defer f.mut()()
 	if f.gamepad.slots == nil {
 		return errors.New("not hosting")
 	}

@@ -3,16 +3,19 @@ package ui
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 	"github.com/planckdotgg/planck/pkg/config"
 	"github.com/planckdotgg/planck/pkg/gamepad"
 )
 
-// gamepadEdit is the Gamepad page's own state across frames.
+// gamepadEdit is the Gamepad page's own state.
 type gamepadEdit struct {
 	// sel is the controller the preview and mapping show, by ID; target
 	// is the input the mapping controls act on, by SDL name.
@@ -22,40 +25,62 @@ type gamepadEdit struct {
 	err, note string
 }
 
-func (a *App) gamepadPage(c *mui.Context, f *settingsFrame) {
-	settingsHeader(c, "Gamepad", "Controllers on this "+machineWord(a.goos)+", and what clients’ controllers become.", nil)
-	columns(c, 1, 1, func() {
-		setPanel(c, "Connected controllers", nil, func() {
-			if len(f.gamepads(a)) == 0 {
-				a.entries(c, f, "gamepad.controllers")
-				return
-			}
-			a.entries(c, f, "gamepad.controllers", "gamepad.preview", "gamepad.mapping")
+// padPoll is how often a page showing controllers asks for them again:
+// the live state moves with no change of the backend's to tell.
+const padPoll = time.Second / 30
+
+func (a *App) gamepadPage(f *settingsFrame) {
+	settingsHeader("Gamepad", "Controllers on this "+machineWord(a.goos)+", and what clients’ controllers become.", nil)
+	f.gamepads()
+	columns(1, 1, func() {
+		setPanel("Connected controllers", nil, func() {
+			mui.DynamicOn(func() bool { return len(f.gamepads()) == 0 }, func(empty bool) {
+				if empty {
+					a.entries(f, "gamepad.controllers")
+					return
+				}
+				a.entries(f, "gamepad.controllers", "gamepad.preview", "gamepad.mapping")
+			})
 		})
-		setPanel(c, "Calibration and feel", nil, func() {
-			a.entries(c, f, "gamepad.leftDeadzone", "gamepad.rightDeadzone", "gamepad.trigger", "gamepad.invertLeft", "gamepad.invertRight",
+		setPanel("Calibration and feel", nil, func() {
+			a.entries(f, "gamepad.leftDeadzone", "gamepad.rightDeadzone", "gamepad.trigger", "gamepad.invertLeft", "gamepad.invertRight",
 				"gamepad.rumble", "gamepad.rumbleStrength")
 		})
 	}, func() {
-		setPanel(c, "When hosting", nil, func() { a.entries(c, f, "gamepad.allowGuests", "gamepad.virtualType", "gamepad.driver") })
-		setPanel(c, "Controller slots", nil, func() { a.entries(c, f, "gamepad.slots") })
+		setPanel("When hosting", nil, func() { a.entries(f, "gamepad.allowGuests", "gamepad.virtualType", "gamepad.driver") })
+		setPanel("Controller slots", nil, func() { a.entries(f, "gamepad.slots") })
 	})
 }
 
-// gamepads are the backend's controllers, asked once a frame and only by
-// a row that shows them: asking keeps the controllers being read.
-func (f *settingsFrame) gamepads(a *App) []GamepadInfo {
+// gamepads are the backend's controllers, asked padPoll apart while the
+// view that first asked shows, and only by a row that shows them.
+func (f *settingsFrame) gamepads() []GamepadInfo {
 	if f.pads == nil {
-		pads := a.backend.Gamepads()
-		f.pads = &pads
+		a := f.a
+		tick := mui.NewSignal[uint64](0)
+		f.pads = mui.NewMemoFunc(func() []GamepadInfo {
+			a.tracks()
+			tick.Get()
+			return a.backend.Gamepads()
+		}, func(x, y []GamepadInfo) bool { return reflect.DeepEqual(x, y) })
+		c := mui.Current()
+		var cancel func()
+		var poll func()
+		poll = func() {
+			tick.Set(tick.Peek() + 1)
+			cancel = c.After(padPoll, poll)
+		}
+		cancel = c.After(padPoll, poll)
+		mui.OnCleanup(func() { cancel() })
 	}
-	return *f.pads
+	return f.pads.Get()
 }
 
 // selectedPad is the controller the preview and mapping act on: the one
 // picked, else the first.
 func (a *App) selectedPad(f *settingsFrame) (GamepadInfo, bool) {
-	pads := f.gamepads(a)
+	pads := f.gamepads()
+	a.tracks()
 	for _, p := range pads {
 		if p.ID == a.set.pad.sel {
 			return p, true
@@ -67,58 +92,81 @@ func (a *App) selectedPad(f *settingsFrame) (GamepadInfo, bool) {
 	return GamepadInfo{}, false
 }
 
-func (a *App) controllerList(c *mui.Context, f *settingsFrame) {
-	pads := f.gamepads(a)
-	if len(pads) == 0 {
-		mui.Column(c).FillWidth().Padding(theme.Space4, 0).Gap(theme.Space1).Label("No controllers").Children(func() {
-			f.title(c, "No controllers attached", theme.RoleText)
-			caption(c, "Plug one in, or pair it over Bluetooth. It shows here as soon as this "+machineWord(a.goos)+" sees it.").
-				FixedLineHeight(theme.LeadingCaption)
-		})
-		return
+// padIDs are the controllers' IDs, a key for what to make again.
+func (f *settingsFrame) padIDs() string {
+	var b strings.Builder
+	for _, p := range f.gamepads() {
+		b.WriteString(p.ID + "\x00")
 	}
-	sel, _ := a.selectedPad(f)
-	mui.Column(c).FillWidth().Gap(2).Children(func() {
-		for _, p := range pads {
-			a.controllerRow(c, p, p.ID == sel.ID)
+	return b.String()
+}
+
+func (a *App) controllerList(f *settingsFrame) {
+	mui.DynamicOn(f.padIDs, func(ids string) {
+		if ids == "" {
+			mui.Column().Label("No controllers").Style(style.Width(style.Fill), style.Padding(theme.Space4, 0), style.Gap(theme.Space1)).Children(func() {
+				f.title("No controllers attached", theme.RoleText)
+				caption("Plug one in, or pair it over Bluetooth. It shows here as soon as this " + machineWord(a.goos) + " sees it.").
+					Style(style.FixedLineHeight(theme.LeadingCaption))
+			})
+			return
 		}
+		mui.Column().Style(style.Width(style.Fill), style.Gap(2)).Children(func() {
+			for _, p := range mui.Untrack(f.gamepads) {
+				id := p.ID
+				a.controllerRow(func() GamepadInfo {
+					for _, q := range f.gamepads() {
+						if q.ID == id {
+							return q
+						}
+					}
+					return GamepadInfo{ID: id}
+				}, func() bool { s, _ := a.selectedPad(f); return s.ID == id })
+			}
+		})
 	})
 }
 
-func (a *App) controllerRow(c *mui.Context, p GamepadInfo, selected bool) {
-	b := mui.ButtonBase(c).FillWidth().MinHeight(40).PaddingX(10).Gap(theme.Space3).AlignItems(mui.Center).Radius(theme.RadiusSm).
-		Label(p.Name).Selected(selected).Cursor(mui.CursorPointer)
-	switch {
-	case selected:
-		b.Background(theme.RoleRaised)
-	case b.Hovered():
-		b.Background(theme.RoleHover)
-	}
+// padLook is what a controller row shows of its controller.
+type padLook struct {
+	name, transport string
+	battery, slot   int
+}
+
+func (a *App) controllerRow(pad func() GamepadInfo, selected func() bool) {
+	look := func() padLook { p := pad(); return padLook{p.Name, p.Transport, p.BatteryPct, p.Slot} }
+	b := mui.ButtonBase().Label(func() string { return look().name }).Selected(selected).Style(style.Width(style.Fill), style.MinHeight(40),
+		style.PaddingX(10), style.Gap(theme.Space3), style.Direction(style.Horizontal), style.Align(style.Center), style.Radius(theme.RadiusSm),
+		style.Cursor(style.CursorPointer), style.Hover(style.Background(theme.RoleHover)), style.When(selected, style.Background(theme.RoleRaised)))
 	b.Children(func() {
-		mui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
-			label(c, p.Name).FontWeight(500).SingleLine()
-			caption(c, "Pad "+strconv.Itoa(p.Slot+1)+" in a stream")
+		mui.DynamicOn(look, func(p padLook) {
+			mui.Column().Style(style.Grow(1), style.Shrink(1), style.Gap(2)).Children(func() {
+				label(p.name).Style(style.FontWeight(500), style.SingleLine(true))
+				caption("Pad " + strconv.Itoa(p.slot+1) + " in a stream")
+			})
+			if p.battery >= 0 {
+				mui.Row().Label("Battery "+strconv.Itoa(p.battery)+" %").Style(style.Gap(4), style.Align(style.Center)).Children(func() {
+					col := theme.RoleDirect
+					if p.battery <= 25 {
+						col = theme.RoleFault
+					}
+					sliceMeter(fixed((p.battery+24)/25), 4, fixed(col))
+					mono(strconv.Itoa(p.battery)+" %").Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText2))
+				})
+			}
+			if p.transport != "" {
+				mui.Box().Style(style.Height(20), style.PaddingX(6), style.Align(style.Center), style.Justify(style.Center),
+					style.Radius(theme.RadiusXs), style.BorderWidth(1), style.BorderColor(theme.RoleBorderStrong)).Children(func() {
+					mono(p.transport).Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText2))
+				})
+			}
 		})
-		if p.BatteryPct >= 0 {
-			mui.Row(c).Gap(4).AlignItems(mui.Center).Label("Battery " + strconv.Itoa(p.BatteryPct) + " %").Children(func() {
-				col := theme.RoleDirect
-				if p.BatteryPct <= 25 {
-					col = theme.RoleFault
-				}
-				sliceMeter(c, (p.BatteryPct+24)/25, 4, col)
-				mono(c, strconv.Itoa(p.BatteryPct)+" %").FontSize(theme.TextCaption).TextColor(theme.RoleText2)
-			})
-		}
-		if p.Transport != "" {
-			mui.Box(c).Height(20).PaddingX(6).AlignItems(mui.Center).Justify(mui.Center).Radius(theme.RadiusXs).Border(1, theme.RoleBorderStrong).Children(func() {
-				mono(c, p.Transport).FontSize(theme.TextMini).TextColor(theme.RoleText2)
-			})
-		}
 	})
-	if b.Clicked() {
-		a.set.pad.sel = p.ID
+	b.OnClick(func() {
+		a.set.pad.sel = mui.Untrack(pad).ID
 		a.set.pad.err, a.set.pad.note = "", ""
-	}
+		a.bump()
+	})
 }
 
 // padButtons are the buttons the live state shows, in XInput order.
@@ -135,66 +183,65 @@ var padButtons = []struct {
 
 // livePreview is the selected controller's state as a stream sends it,
 // and Test rumble.
-func (a *App) livePreview(c *mui.Context, f *settingsFrame) {
-	p, ok := a.selectedPad(f)
-	if !ok {
-		return
-	}
-	mui.Column(c).FillWidth().Gap(theme.Space2).Label("Live state").Children(func() {
-		mui.Row(c).FillWidth().AlignItems(mui.Center).Children(func() {
-			f.title(c, "Live state", theme.RoleText)
-			mui.Spacer(c)
-			if button(c, buttonSecondary, "Test rumble", false).Clicked() {
-				a.set.pad.err, a.set.pad.note = "", ""
-				if err := a.backend.TestGamepadRumble(p.ID); err != nil {
-					a.set.pad.err = "Could not rumble: " + err.Error()
+func (a *App) livePreview(f *settingsFrame) {
+	state := func() GamepadState { p, _ := a.selectedPad(f); return p.State }
+	mui.Show(func() bool { _, ok := a.selectedPad(f); return ok }, func() {
+		mui.Column().Label("Live state").Style(style.Width(style.Fill), style.Gap(theme.Space2)).Children(func() {
+			mui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
+				f.title("Live state", theme.RoleText)
+				mui.Spacer()
+				button(buttonSecondary, "Test rumble", false).OnClick(func() {
+					p := mui.Untrack(func() GamepadInfo { p, _ := a.selectedPad(f); return p })
+					a.set.pad.err, a.set.pad.note = "", ""
+					if err := a.backend.TestGamepadRumble(p.ID); err != nil {
+						a.set.pad.err = "Could not rumble: " + err.Error()
+					}
+					a.bump()
+				})
+			})
+			mui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(4)).Children(func() {
+				for _, pb := range padButtons {
+					padButton(pb.name, func() bool { return state().Buttons&pb.bit != 0 })
 				}
-			}
-		})
-		mui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
-			for _, pb := range padButtons {
-				padButton(c, pb.name, p.State.Buttons&pb.bit != 0)
-			}
-		})
-		s := p.State
-		axisRow(c, "Left stick", stickNorm(s.LX), stickNorm(s.LY))
-		axisRow(c, "Right stick", stickNorm(s.RX), stickNorm(s.RY))
-		mui.Row(c).FillWidth().Gap(theme.Space3).AlignItems(mui.Center).Children(func() {
-			triggerBar(c, "LT", s.LT)
-			triggerBar(c, "RT", s.RT)
+			})
+			axisRow("Left stick", func() float64 { return stickNorm(state().LX) }, func() float64 { return stickNorm(state().LY) })
+			axisRow("Right stick", func() float64 { return stickNorm(state().RX) }, func() float64 { return stickNorm(state().RY) })
+			mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space3), style.Align(style.Center)).Children(func() {
+				triggerBar("LT", func() uint8 { return state().LT })
+				triggerBar("RT", func() uint8 { return state().RT })
+			})
 		})
 	})
 }
 
 func stickNorm(v int16) float64 { return float64(v) / 32767 }
 
-func padButton(c *mui.Context, name string, down bool) {
-	state := " released"
-	if down {
-		state = " pressed"
-	}
-	box := mui.Box(c).Height(22).MinWidth(26).PaddingX(6).AlignItems(mui.Center).Justify(mui.Center).Radius(theme.RadiusXs).
-		Label(name + state)
-	col := theme.RoleText3
-	if down {
-		box.Background(theme.RoleAccent)
-		col = theme.RoleOnAccent
-	} else {
-		box.Border(1, theme.RoleBorder)
-	}
-	box.Children(func() { mono(c, name).FontSize(theme.TextMini).TextColor(col) })
+func padButton(name string, down func() bool) {
+	box := mui.Box().Label(func() string {
+		if down() {
+			return name + " pressed"
+		}
+		return name + " released"
+	}).Style(style.Height(22), style.MinWidth(26), style.PaddingX(6), style.Align(style.Center), style.Justify(style.Center),
+		style.Radius(theme.RadiusXs), style.BorderWidth(1), style.BorderColor(theme.RoleBorder),
+		style.When(down, style.Background(theme.RoleAccent), style.BorderColor(theme.RoleAccent)))
+	box.Children(func() {
+		mono(name).Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3), style.When(down, style.TextColor(theme.RoleOnAccent)))
+	})
 }
 
 // axisRow shows a stick's X and Y, each a bar from the centre and its
 // value in percent.
-func axisRow(c *mui.Context, name string, x, y float64) {
-	mui.Row(c).FillWidth().Gap(theme.Space3).AlignItems(mui.Center).Label(fmt.Sprintf("%s X %+.0f %%, Y %+.0f %%", name, x*100, y*100)).Children(func() {
-		caption(c, name).Width(84)
-		for _, v := range [2]float64{x, y} {
-			mui.Box(c).Grow(1).Basis(0).Height(6).Draw(func(p *mui.Painter, r mui.Rect) {
+func axisRow(name string, x, y func() float64) {
+	mui.Row().Label(func() string { return fmt.Sprintf("%s X %+.0f %%, Y %+.0f %%", name, x()*100, y()*100) }).
+		Style(style.Width(style.Fill), style.Gap(theme.Space3), style.Align(style.Center)).Children(func() {
+		caption(name).Style(style.Width(84))
+		for _, v := range [2]func() float64{x, y} {
+			bar := mui.Box().Style(style.Grow(1), style.Basis(0), style.Height(6))
+			bar.Draw(func(p *mui.Painter, r mui.Rect) {
 				p.Fill(r, theme.RoleWell, 3)
 				mid := r.X + r.W/2
-				w := float32(v) * r.W / 2
+				w := float32(mui.Untrack(v)) * r.W / 2
 				if w < 0 {
 					p.Fill(mui.Rect{X: mid + w, Y: r.Y, W: -w, H: r.H}, theme.RoleAccent, 3)
 				} else {
@@ -202,19 +249,24 @@ func axisRow(c *mui.Context, name string, x, y float64) {
 				}
 				p.Fill(mui.Rect{X: mid - 0.5, Y: r.Y - 1, W: 1, H: r.H + 2}, theme.RoleBorderStrong, 0)
 			})
-			mono(c, fmt.Sprintf("%+4.0f", v*100)).FontSize(theme.TextCaption).TextColor(theme.RoleText2).Width(36)
+			repaintOn(bar, func() { v() })
+			mono(func() string { return fmt.Sprintf("%+4.0f", v()*100) }).
+				Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText2), style.Width(36))
 		}
 	})
 }
 
-func triggerBar(c *mui.Context, name string, v uint8) {
-	frac := float32(v) / 255
-	mui.Row(c).Grow(1).Basis(0).Gap(theme.Space2).AlignItems(mui.Center).Label(fmt.Sprintf("%s %.0f %%", name, frac*100)).Children(func() {
-		mono(c, name).FontSize(theme.TextCaption).TextColor(theme.RoleText2).Width(20)
-		mui.Box(c).Grow(1).Height(6).Draw(func(p *mui.Painter, r mui.Rect) {
+func triggerBar(name string, v func() uint8) {
+	frac := func() float32 { return float32(v()) / 255 }
+	mui.Row().Label(func() string { return fmt.Sprintf("%s %.0f %%", name, frac()*100) }).
+		Style(style.Grow(1), style.Basis(0), style.Gap(theme.Space2), style.Align(style.Center)).Children(func() {
+		mono(name).Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText2), style.Width(20))
+		bar := mui.Box().Style(style.Grow(1), style.Height(6))
+		bar.Draw(func(p *mui.Painter, r mui.Rect) {
 			p.Fill(r, theme.RoleWell, 3)
-			p.Fill(mui.Rect{X: r.X, Y: r.Y, W: r.W * frac, H: r.H}, theme.RoleAccent, 3)
+			p.Fill(mui.Rect{X: r.X, Y: r.Y, W: r.W * mui.Untrack(frac), H: r.H}, theme.RoleAccent, 3)
 		})
+		repaintOn(bar, func() { frac() })
 	})
 }
 
@@ -273,61 +325,79 @@ func bindingText(line, target string) string {
 	return strings.Join(parts, ", ")
 }
 
+// padTarget is the input the mapping acts on.
+func (a *App) padTarget() string {
+	a.tracks()
+	if t := a.set.pad.target; indexOf(padInputs, t) >= 0 {
+		return t
+	}
+	return padInputs[0]
+}
+
 // mappingRows pick an input of the selected controller to map, unmap or
 // reset, and copy or paste the whole mapping as an SDL gamecontrollerdb
 // line.
-func (a *App) mappingRows(c *mui.Context, f *settingsFrame) {
-	p, ok := a.selectedPad(f)
-	if !ok {
-		return
-	}
+func (a *App) mappingRows(f *settingsFrame) {
 	ed := &a.set.pad
-	if indexOf(padInputs, ed.target) < 0 {
-		ed.target = padInputs[0]
-	}
-	mui.Column(c).FillWidth().Gap(theme.Space2).Label("Button mapping").Children(func() {
-		f.row(c, "Button mapping", mappingHelp(p), func() {})
-		mui.Row(c).FillWidth().Gap(theme.Space2).AlignItems(mui.Center).Children(func() {
-			dropdown(c, "Input to map", &ed.target, padInputs, padInputLabels, 168)
-			bound := bindingText(p.Mapping, ed.target)
-			if bound == "" {
-				bound = "unmapped"
-			}
-			mono(c, bound).FontSize(12).TextColor(theme.RoleText2).Grow(1).Shrink(1).SingleLine()
-		})
-		mui.Row(c).FillWidth().Wrap().Gap(theme.Space2).Children(func() {
-			act := func(text string, do func() error) {
-				if button(c, buttonSecondary, text, false).Clicked() {
-					ed.err, ed.note = "", ""
-					if err := do(); err != nil {
-						ed.err = err.Error()
+	pad := func() GamepadInfo { p, _ := a.selectedPad(f); return p }
+	c := mui.Current()
+	mui.Show(func() bool { _, ok := a.selectedPad(f); return ok }, func() {
+		mui.Column().Label("Button mapping").Style(style.Width(style.Fill), style.Gap(theme.Space2)).Children(func() {
+			row(f, "Button mapping", func() string { return mappingHelp(pad()) }, func() {})
+			mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Align(style.Center)).Children(func() {
+				dropdown("Input to map", a.padTarget, func(v string) {
+					ed.target = v
+					a.bump()
+				}, padInputs, padInputLabels, 168)
+				mono(func() string {
+					if b := bindingText(pad().Mapping, a.padTarget()); b != "" {
+						return b
 					}
+					return "unmapped"
+				}).Style(style.FontSize(12), style.TextColor(theme.RoleText2), style.Grow(1), style.Shrink(1), style.SingleLine(true))
+			})
+			mui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(theme.Space2)).Children(func() {
+				act := func(text string, do func(id, target string) error) {
+					button(buttonSecondary, text, false).OnClick(func() {
+						ed.err, ed.note = "", ""
+						if err := do(mui.Untrack(pad).ID, mui.Untrack(a.padTarget)); err != nil {
+							ed.err = err.Error()
+						}
+						a.bump()
+					})
 				}
-			}
-			act("Map", func() error { return a.backend.MapGamepadButton(p.ID, ed.target) })
-			act("Unmap", func() error { return a.backend.UnmapGamepadButton(p.ID, ed.target) })
-			act("Reset to default", func() error { return a.backend.ResetGamepadMapping(p.ID) })
-			if button(c, buttonGhost, "Copy SDL map", false).Clicked() {
-				c.WriteClipboard(p.Mapping)
-				ed.err, ed.note = "", "Copied the mapping."
-			}
-			if button(c, buttonGhost, "Paste SDL map", false).Clicked() {
-				ed.err, ed.note = "", ""
-				if err := a.backend.SetGamepadSDLMapping(p.ID, c.ReadClipboard()); err != nil {
-					ed.err = "That is not an SDL mapping: " + strings.TrimPrefix(err.Error(), "gamepad: ")
-				} else {
-					ed.note = "Pasted the mapping."
+				act("Map", a.backend.MapGamepadButton)
+				act("Unmap", a.backend.UnmapGamepadButton)
+				act("Reset to default", func(id, _ string) error { return a.backend.ResetGamepadMapping(id) })
+				button(buttonGhost, "Copy SDL map", false).OnClick(func() {
+					c.WriteClipboard(mui.Untrack(pad).Mapping)
+					ed.err, ed.note = "", "Copied the mapping."
+					a.bump()
+				})
+				button(buttonGhost, "Paste SDL map", false).OnClick(func() {
+					ed.err, ed.note = "", ""
+					if err := a.backend.SetGamepadSDLMapping(mui.Untrack(pad).ID, c.Clipboard().Text()); err != nil {
+						ed.err = "That is not an SDL mapping: " + strings.TrimPrefix(err.Error(), "gamepad: ")
+					} else {
+						ed.note = "Pasted the mapping."
+					}
+					a.bump()
+				})
+			})
+			mui.DynamicOn(func() [3]string {
+				a.tracks()
+				return [3]string{pad().Learning, ed.err, ed.note}
+			}, func(k [3]string) {
+				switch {
+				case k[0] != "":
+					infoWell(learnPrompt(k[0]) + " Map waits ten seconds.")
+				case k[1] != "":
+					warningLine(k[1])
+				case k[2] != "":
+					caption(k[2]).Style(style.TextColor(theme.RoleDirect))
 				}
-			}
+			})
 		})
-		switch {
-		case p.Learning != "":
-			infoWell(c, learnPrompt(p.Learning)+" Map waits ten seconds.")
-		case ed.err != "":
-			warningLine(c, ed.err)
-		case ed.note != "":
-			caption(c, ed.note).TextColor(theme.RoleDirect)
-		}
 	})
 }
 
@@ -338,15 +408,17 @@ func mappingHelp(p GamepadInfo) string {
 	return "The default mapping for " + p.Name + "."
 }
 
-// percentRow is a 0 to max percent slider.
-func (f *settingsFrame) percentRow(c *mui.Context, title, help string, v *int, limit int) {
-	f.row(c, title, help, func() {
-		x := float64(*v)
-		c.Key("pct:" + title)
-		if mui.Slider(c, &x, 0, float64(limit)).Label(title).Width(160).Changed() {
-			*v = int(math.Round(x))
-		}
-		mono(c, strconv.Itoa(*v)+" %").FontSize(theme.TextCaption).TextColor(theme.RoleText2).Width(44)
+// percentRow is a 0 to limit percent slider of the gamepad setting field
+// picks.
+func (f *settingsFrame) percentRow(title, help string, field func(*GamepadSettings) *int, limit int) {
+	get := func() int { gp := f.gp(); return *field(&gp) }
+	f.row(title, help, func() {
+		x := bound(func() float64 { return float64(get()) }, func(v float64) {
+			f.setGP(func(gp *GamepadSettings) { *field(gp) = int(math.Round(v)) })
+		})
+		mui.Slider(x, 0, float64(limit)).Label(title).Style(style.Width(160))
+		mono(func() string { return strconv.Itoa(get()) + " %" }).
+			Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText2), style.Width(44))
 	})
 }
 
@@ -362,92 +434,122 @@ var (
 	virtualPadLabels = []string{"Xbox 360", "DualShock 4", "DualSense"}
 )
 
-func (a *App) virtualTypeRow(c *mui.Context, f *settingsFrame) {
-	f.row(c, "Virtual controller type", "What games see a client’s controllers as.", func() {
-		dropdown(c, "Virtual controller type", &f.gp.VirtualType, virtualPadValues, virtualPadLabels, 160)
+func (a *App) padStatus() VirtualPadStatus { a.tracks(); return a.backend.VirtualPadStatus() }
+
+func (a *App) virtualTypeRow(f *settingsFrame) {
+	f.row("Virtual controller type", "What games see a client’s controllers as.", func() {
+		dropdown("Virtual controller type", func() string { return f.gp().VirtualType },
+			func(v string) { f.setGP(func(gp *GamepadSettings) { gp.VirtualType = v }) }, virtualPadValues, virtualPadLabels, 160)
 	})
-	st := a.backend.VirtualPadStatus()
-	if f.gp.VirtualType == VirtualPadDualSense && st.Installed && st.Effective(gamepad.PadDualSense) != gamepad.PadDualSense {
-		infoWell(c, st.DriverName+" has no DualSense. Games see a DualShock 4, which most treat the same.")
-	}
+	mui.Show(func() bool {
+		st := a.padStatus()
+		return f.gp().VirtualType == VirtualPadDualSense && st.Installed && st.Effective(gamepad.PadDualSense) != gamepad.PadDualSense
+	}, func() {
+		infoWell(func() string {
+			return a.padStatus().DriverName + " has no DualSense. Games see a DualShock 4, which most treat the same."
+		})
+	})
+}
+
+// driverLook is what the virtual gamepad driver line shows.
+type driverLook struct {
+	installed  bool
+	text, hint string
 }
 
 // virtualPadStatusLine says whether this machine has a virtual controller
 // driver and, when not, how to get one.
-func (a *App) virtualPadStatusLine(c *mui.Context, f *settingsFrame) {
-	st := a.backend.VirtualPadStatus()
-	bars, col, text, hint := 3, theme.RoleDirect, st.DriverName+" is installed.", ""
-	switch {
-	case st.Installed:
-	case st.DriverName != "":
-		bars, col, text, hint = 0, theme.RoleText3, st.DriverName+" is not installed.", st.InstallHint
-	case st.InstallHint == "":
-		bars, col, text = 0, theme.RoleText3, "Checking for a virtual gamepad driver…"
-	default:
-		bars, col, text = 0, theme.RoleText3, st.InstallHint
-	}
-	f.row(c, "Virtual gamepad driver", "", func() {})
-	mui.Column(c).FillWidth().Gap(theme.Space1).Label("Virtual gamepad driver status").Children(func() {
-		mui.Row(c).FillWidth().Gap(theme.Space2).AlignItems(mui.Center).Children(func() {
-			sliceMeter(c, bars, 3, col)
-			secondary(c, text).Grow(1).Shrink(1)
-		})
-		if hint != "" {
-			caption(c, hint).FixedLineHeight(theme.LeadingCaption)
+func (a *App) virtualPadStatusLine(f *settingsFrame) {
+	look := func() driverLook {
+		switch st := a.padStatus(); {
+		case st.Installed:
+			return driverLook{true, st.DriverName + " is installed.", ""}
+		case st.DriverName != "":
+			return driverLook{false, st.DriverName + " is not installed.", st.InstallHint}
+		case st.InstallHint == "":
+			return driverLook{false, "Checking for a virtual gamepad driver…", ""}
+		default:
+			return driverLook{false, st.InstallHint, ""}
 		}
+	}
+	f.row("Virtual gamepad driver", "", func() {})
+	mui.Column().Label("Virtual gamepad driver status").Style(style.Width(style.Fill), style.Gap(theme.Space1)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Align(style.Center)).Children(func() {
+			sliceMeter(func() int {
+				if look().installed {
+					return 3
+				}
+				return 0
+			}, 3, func() style.Color {
+				if look().installed {
+					return theme.RoleDirect
+				}
+				return theme.RoleText3
+			})
+			secondary(func() string { return look().text }).Style(style.Grow(1), style.Shrink(1))
+		})
+		hint := func() string { return look().hint }
+		mui.Show(func() bool { return hint() != "" }, func() {
+			caption(hint).Style(style.FixedLineHeight(theme.LeadingCaption))
+		})
 	})
+}
+
+// slotsKey is the host's slots, a key for what to make again: "" when
+// it is not hosting.
+func (a *App) slotsKey() string {
+	a.tracks()
+	slots := a.backend.HostGamepadSlots()
+	if slots == nil {
+		return ""
+	}
+	return fmt.Sprint(slots)
 }
 
 // slotRows are the host's four virtual controller slots, each with its
 // moves, and Reset slots.
-func (a *App) slotRows(c *mui.Context, f *settingsFrame) {
-	slots := a.backend.HostGamepadSlots()
-	mui.Column(c).FillWidth().Gap(theme.Space2).Label("Controller slots").Children(func() {
-		mui.Row(c).FillWidth().AlignItems(mui.Center).Gap(theme.Space4).Children(func() {
-			mui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
-				f.title(c, "Controller slots", theme.RoleText)
-				caption(c, "A game’s players 1 to 4. A client’s controllers take them in the order they first send input.").
-					FixedLineHeight(theme.LeadingCaption)
+func (a *App) slotRows(f *settingsFrame) {
+	mui.Column().Label("Controller slots").Style(style.Width(style.Fill), style.Gap(theme.Space2)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(theme.Space4)).Children(func() {
+			mui.Column().Style(style.Grow(1), style.Shrink(1), style.Gap(2)).Children(func() {
+				f.title("Controller slots", theme.RoleText)
+				caption("A game’s players 1 to 4. A client’s controllers take them in the order they first send input.").
+					Style(style.FixedLineHeight(theme.LeadingCaption))
 			})
-			if slots != nil && button(c, buttonSecondary, "Reset slots", false).Clicked() {
-				a.setSettingsErr(a.backend.ResetGamepadSlots())
+			mui.Show(func() bool { return a.slotsKey() != "" }, func() {
+				button(buttonSecondary, "Reset slots", false).OnClick(func() { a.setSettingsErr(a.backend.ResetGamepadSlots()) })
+			})
+		})
+		mui.DynamicOn(a.slotsKey, func(key string) {
+			if key == "" {
+				caption("Slots fill while this " + machineWord(a.goos) + " hosts.").Style(style.TextColor(theme.RoleText3))
+				return
+			}
+			slots := a.backend.HostGamepadSlots()
+			for i, s := range slots {
+				mui.Row().Style(style.Width(style.Fill), style.MinHeight(32), style.Gap(theme.Space2), style.Align(style.Center)).Children(func() {
+					mono(strconv.Itoa(s.Slot+1)).Style(style.FontSize(12), style.TextColor(theme.RoleText3), style.Width(16))
+					who, col := "Empty", theme.RoleText3
+					if s.Pad >= 0 {
+						who, col = "Client controller "+strconv.Itoa(s.Pad+1), theme.RoleText
+					}
+					label(who).Style(style.TextColor(col), style.Grow(1), style.Shrink(1), style.SingleLine(true))
+					move := func(dir string, to int) {
+						off := to < 0 || to >= len(slots)
+						b := mui.ButtonBase().Label("Move slot "+strconv.Itoa(s.Slot+1)+" "+strings.ToLower(dir)).Disabled(off).Group().
+							Style(style.Height(theme.SizeControl), style.PaddingX(theme.Space2), style.Align(style.Center), style.Radius(theme.RadiusSm))
+						fg := style.Of(style.TextColor(theme.RoleBorderStrong))
+						if !off {
+							b.Style(style.Cursor(style.CursorPointer), style.Hover(style.Background(theme.RoleHover)))
+							fg = style.Of(style.TextColor(theme.RoleText2), style.GroupHover(style.TextColor(theme.RoleText)))
+						}
+						b.Children(func() { label(dir).Style(style.FontWeight(600), fg) })
+						b.OnClick(func() { a.setSettingsErr(a.backend.ReorderGamepadSlot(i, to)) })
+					}
+					move("Up", i-1)
+					move("Down", i+1)
+				})
 			}
 		})
-		if slots == nil {
-			caption(c, "Slots fill while this "+machineWord(a.goos)+" hosts.").TextColor(theme.RoleText3)
-			return
-		}
-		for i, s := range slots {
-			mui.Row(c).FillWidth().MinHeight(32).Gap(theme.Space2).AlignItems(mui.Center).Children(func() {
-				mono(c, strconv.Itoa(s.Slot+1)).FontSize(12).TextColor(theme.RoleText3).Width(16)
-				who := "Empty"
-				col := theme.RoleText3
-				if s.Pad >= 0 {
-					who, col = "Client controller "+strconv.Itoa(s.Pad+1), theme.RoleText
-				}
-				label(c, who).TextColor(col).Grow(1).Shrink(1).SingleLine()
-				move := func(dir string, to int) {
-					off := to < 0 || to >= len(slots)
-					b := mui.ButtonBase(c).Height(theme.SizeControl).PaddingX(theme.Space2).AlignItems(mui.Center).Radius(theme.RadiusSm).
-						Label("Move slot " + strconv.Itoa(s.Slot+1) + " " + strings.ToLower(dir)).Disabled(off)
-					col := theme.RoleText2
-					switch {
-					case off:
-						col = theme.RoleBorderStrong
-					case b.Hovered():
-						b.Background(theme.RoleHover).Cursor(mui.CursorPointer)
-						col = theme.RoleText
-					default:
-						b.Cursor(mui.CursorPointer)
-					}
-					b.Children(func() { label(c, dir).FontWeight(600).TextColor(col) })
-					if b.Clicked() {
-						a.setSettingsErr(a.backend.ReorderGamepadSlot(i, to))
-					}
-				}
-				move("Up", i-1)
-				move("Down", i+1)
-			})
-		}
 	})
 }

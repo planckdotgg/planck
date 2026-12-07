@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 	"github.com/planckdotgg/planck/pkg/audio"
@@ -22,6 +24,10 @@ type statsSample struct {
 
 // statsKeep is how many seconds of a stream the charts keep.
 const statsKeep = 3600
+
+// statsTick is how often the live page reads the stream's statistics:
+// they move with no change of the backend's to tell.
+const statsTick = 250 * time.Millisecond
 
 // statsHistory is the live stream's samples, one a second, and the window
 // the glass-to-glass chart shows.
@@ -58,7 +64,8 @@ func (h *statsHistory) add(s SessionStats, now time.Time) {
 }
 
 // sampleStats keeps the charts' history whatever page is open, reading
-// the stream's statistics at most once a second.
+// the stream's statistics at most once a second. Handlers and Watch
+// applies only.
 func (a *App) sampleStats(now time.Time) {
 	if !a.stats.polled.IsZero() && now.Sub(a.stats.polled) < time.Second {
 		return
@@ -66,7 +73,21 @@ func (a *App) sampleStats(now time.Time) {
 	a.stats.polled = now
 	if st := a.backend.SessionStats(); st.Live {
 		a.stats.add(st, now)
+		a.statsGen.Set(a.statsGen.Peek() + 1)
 	}
+}
+
+// sampleEverySecond samples the stream's statistics each second while the
+// window c shows.
+func (a *App) sampleEverySecond(c *mui.Context) {
+	var cancel func()
+	var tick func()
+	tick = func() {
+		a.sampleStats(c.Now())
+		cancel = c.After(time.Second, tick)
+	}
+	cancel = c.After(time.Second, tick)
+	mui.OnCleanup(func() { cancel() })
 }
 
 // tail is the last n samples, or all of them for n 0.
@@ -77,26 +98,67 @@ func (h *statsHistory) tail(n int) []statsSample {
 	return h.samples[len(h.samples)-n:]
 }
 
-func (a *App) statisticsScreen(c *mui.Context) {
-	st := a.backend.SessionStats()
-	mui.Column(c).FillWidth().MaxWidth(hostsColumn).AlignSelf(mui.Center).Gap(theme.Space4).Children(func() {
+// liveTail is tail for a binding: it follows the samples kept.
+func (a *App) liveTail(n func() int) []statsSample {
+	a.statsGen.Get()
+	return a.stats.tail(n())
+}
+
+// statsWindow is the glass-to-glass chart's window, for a binding.
+func (a *App) statsWindow() int {
+	a.statsGen.Get()
+	return a.stats.window
+}
+
+// statsView is what the live page reads: the stream's statistics, read
+// again each statsTick, and the time now.
+type statsView struct {
+	st  func() SessionStats
+	now func() time.Time
+}
+
+func (a *App) statisticsScreen() {
+	c := mui.Current()
+	tick := mui.NewSignal[uint64](0)
+	var cancel func()
+	var loop func()
+	loop = func() {
+		tick.Set(tick.Peek() + 1)
+		cancel = c.After(statsTick, loop)
+	}
+	cancel = c.After(statsTick, loop)
+	mui.OnCleanup(func() { cancel() })
+	stM := mui.NewMemoFunc(func() SessionStats {
+		a.tracks()
+		tick.Get()
+		return a.backend.SessionStats()
+	}, func(x, y SessionStats) bool { return reflect.DeepEqual(x, y) })
+	v := statsView{st: stM.Get, now: func() time.Time { tick.Get(); return c.Now() }}
+	mui.WatchFunc(stM.Get, func(st, _ SessionStats) {
 		if st.Live {
 			a.stats.add(st, c.Now())
-			a.liveStats(c, st)
-			return
+			a.statsGen.Set(a.statsGen.Peek() + 1)
 		}
-		a.idleStats(c)
+	}, nil)
+	mui.Column().Style(style.Width(style.Fill), style.MaxWidth(hostsColumn), style.AlignSelf(style.Center), style.Gap(theme.Space4)).Children(func() {
+		mui.DynamicOn(func() bool { return v.st().Live }, func(live bool) {
+			if live {
+				a.liveStats(c, v)
+				return
+			}
+			a.idleStats()
+		})
 	})
 }
 
 // statPanel is a Statistics panel: a section label, an optional head on
 // its right, and its body.
-func statPanel(c *mui.Context, title string, head func(), body func()) mui.Element {
-	return mui.Column(c).Background(theme.RoleSurface).Border(1, theme.RoleBorder).Radius(theme.RadiusMd).
-		Padding(theme.Space4, 20).Gap(theme.Space3).Children(func() {
-		mui.Row(c).FillWidth().AlignItems(mui.Center).Gap(theme.Space2).Children(func() {
-			sectionLabel(c, title)
-			mui.Spacer(c)
+func statPanel(title string, head func(), body func()) mui.Element {
+	return mui.Column().Style(style.Background(theme.RoleSurface), style.BorderWidth(1), style.BorderColor(theme.RoleBorder),
+		style.Radius(theme.RadiusMd), style.Padding(theme.Space4, 20), style.Gap(theme.Space3)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(theme.Space2)).Children(func() {
+			sectionLabel(title)
+			mui.Spacer()
 			if head != nil {
 				head()
 			}
@@ -106,34 +168,34 @@ func statPanel(c *mui.Context, title string, head func(), body func()) mui.Eleme
 }
 
 // figure is a big mono reading and its unit.
-func figure(c *mui.Context, v, unit string, size float32, col mui.Color) {
-	mui.Row(c).AlignItems(mui.Baseline).Gap(6).Children(func() {
-		mono(c, v).FontSize(size).FontWeight(500).TextColor(col)
-		mono(c, unit).FontSize(theme.TextBody + 1).TextColor(theme.RoleText3)
+func figure[V mui.StringValue](v V, unit string, size float32, col style.Color) {
+	mui.Row().Style(style.Align(style.Baseline), style.Gap(6)).Children(func() {
+		mono(v).Style(style.FontSize(size), style.FontWeight(500), style.TextColor(col))
+		mono(unit).Style(style.FontSize(theme.TextBody+1), style.TextColor(theme.RoleText3))
 	})
 }
 
 // counter is a label over a mono value.
-func counter(c *mui.Context, name, value string, col mui.Color) mui.Element {
-	return mui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-		caption(c, name)
-		mono(c, value).TextColor(col)
+func counter[V mui.StringValue](name string, value V, col func() style.Color) mui.Element {
+	return mui.Column().Style(style.Grow(1), style.Basis(0), style.Gap(2)).Children(func() {
+		caption(name)
+		mono(value).Style(style.Dynamic(func() style.Attr { return style.TextColor(col()) }))
 	})
 }
 
 // capPill is one of the session header's capabilities.
-func capPill(c *mui.Context, fn func()) {
-	mui.Row(c).Height(theme.SizeTargetMin).PaddingX(theme.Space2).Gap(6).AlignItems(mui.Center).
-		Radius(theme.RadiusXs).Border(1, theme.RoleBorderStrong).Children(fn)
+func capPill(fn func()) {
+	mui.Row().Style(style.Height(theme.SizeTargetMin), style.PaddingX(theme.Space2), style.Gap(6), style.Align(style.Center),
+		style.Radius(theme.RadiusXs), style.BorderWidth(1), style.BorderColor(theme.RoleBorderStrong)).Children(fn)
 }
 
-func capText(c *mui.Context, s string) mui.Element {
-	return mono(c, s).FontSize(theme.TextCaption).TextColor(theme.RoleText2)
+func capText[V mui.StringValue](s V) mui.Element {
+	return mono(s).Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText2))
 }
 
 // checkMark draws a tick in col.
-func checkMark(c *mui.Context, size float32, col mui.Color) {
-	mui.Box(c).Size(size, size).Shrink(0).Draw(func(p *mui.Painter, r mui.Rect) {
+func checkMark(size float32, col style.Color) {
+	mui.Box().Style(style.Width(size), style.Height(size), style.NoShrink(true)).Draw(func(p *mui.Painter, r mui.Rect) {
 		s := r.W / 12
 		p.StrokePolyline([][2]float32{{r.X + 2*s, r.Y + 6.5*s}, {r.X + 4.75*s, r.Y + 9.25*s}, {r.X + 10*s, r.Y + 3*s}}, 1.5, col)
 	})
@@ -168,133 +230,170 @@ func frameBudgetMs(fps int) float64 {
 	return 1000 / float64(fps)
 }
 
-func (a *App) liveStats(c *mui.Context, st SessionStats) {
-	a.sessionHeader(c, st)
-	mui.Row(c).FillWidth().Gap(theme.Space4).AlignItems(mui.Stretch).Children(func() {
-		a.glassStatPanel(c, st).Grow(648).Basis(0)
-		framesStatPanel(c, st).Grow(408).Basis(0)
-	})
-	mui.Row(c).FillWidth().Gap(theme.Space4).AlignItems(mui.Stretch).Children(func() {
-		a.bitrateStatPanel(c, st).Grow(360).Basis(0)
-		a.lossStatPanel(c, st).Grow(360).Basis(0)
-		audioStatPanel(c, st).Grow(320).Basis(0)
-	})
-	a.diagnostics(c, st)
-	// Figures move at 4 Hz without a backend change to wake the page.
-	mui.Box(c).Size(0, 0).Draw(func(p *mui.Painter, r mui.Rect) { p.After(250 * time.Millisecond) })
+// showText shows text while it is not empty.
+func showText(text func() string, fn func(text func() string)) {
+	mui.Show(func() bool { return text() != "" }, func() { fn(text) })
 }
 
-func (a *App) sessionHeader(c *mui.Context, st SessionStats) {
-	mui.Column(c).FillWidth().Background(theme.RoleSurface).Border(1, theme.RoleBorder).Radius(theme.RadiusMd).
-		Padding(theme.Space4, 20).Gap(14).Children(func() {
-		mui.Row(c).FillWidth().AlignItems(mui.Center).Gap(theme.Space3).Children(func() {
-			heading(c, st.HostName, theme.TextDisplay)
-			mui.Row(c).Height(theme.SizeTargetMin).PaddingX(10).Gap(6).AlignItems(mui.Center).Radius(theme.RadiusPill).
-				Background(hostingOnFill).Children(func() {
-				mui.Box(c).Size(6, 6).Radius(3).Background(theme.RoleAccent)
-				live := "STREAMING"
-				if !st.Started.IsZero() {
-					live += " " + formatClock(c.Now().Sub(st.Started))
-				}
-				mono(c, live).FontSize(theme.TextCaption).LetterSpacing(0.04 * theme.TextCaption).TextColor(theme.RoleAccent)
-			})
-			mui.Spacer(c)
-			if a.streamWin != nil && button(c, buttonSecondary, "Bring stream forward", false).Clicked() {
-				a.streamWin.OpenStreamWindow(st.HostName)
-			}
-			d := mui.ButtonBase(c).Label("Disconnect").Height(theme.SizeControl).PaddingX(theme.Space3).
-				Radius(theme.RadiusSm).Border(1, theme.RoleBorder.Mix(theme.RoleFault, 0.55)).Cursor(mui.CursorPointer)
-			if d.Hovered() {
-				d.Background(theme.RoleFault.Alpha(0.12))
-			}
-			d.Children(func() { label(c, "Disconnect").FontWeight(600).TextColor(theme.RoleFault) })
-			if d.Clicked() {
-				a.disconnect()
-			}
-		})
-		mui.Row(c).FillWidth().Gap(theme.Space2).AlignItems(mui.Center).Wrap().Children(func() {
-			capPill(c, func() {
-				col := signalColor(st.PathKind)
-				sliceMeter(c, pathBars(st.PathKind), 3, col)
-				label(c, pathLabel(st.PathKind)).FontSize(theme.TextCaption + 1).FontWeight(500)
-				if st.RTTMs > 0 {
-					capText(c, fmt.Sprintf("%.2f ms rtt", st.RTTMs)).TextColor(col)
-				}
-			})
-			if st.Width > 0 {
-				res := fmt.Sprintf("%d×%d", st.Width, st.Height)
-				if st.TargetFPS > 0 {
-					res += fmt.Sprintf(" @ %d Hz", st.TargetFPS)
-				}
-				capPill(c, func() { capText(c, res) })
-			}
-			if f := formatFormat(st); f != "" {
-				capPill(c, func() { capText(c, f) })
-			}
-			if st.EncoderGPU != "" {
-				capPill(c, func() {
-					capText(c, shortGPU(st.EncoderGPU)).TextColor(theme.RoleText)
-					if st.EncoderAPI != "" {
-						capText(c, st.EncoderAPI).TextColor(theme.RoleText3)
+func (a *App) liveStats(c *mui.Context, v statsView) {
+	a.sessionHeader(v)
+	mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space4), style.Align(style.Stretch)).Children(func() {
+		a.glassStatPanel(v).Style(style.Grow(648), style.Basis(0))
+		framesStatPanel(v).Style(style.Grow(408), style.Basis(0))
+	})
+	mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space4), style.Align(style.Stretch)).Children(func() {
+		a.bitrateStatPanel(v).Style(style.Grow(360), style.Basis(0))
+		a.lossStatPanel(v).Style(style.Grow(360), style.Basis(0))
+		audioStatPanel(v).Style(style.Grow(320), style.Basis(0))
+	})
+	a.diagnostics(c, v)
+}
+
+func (a *App) sessionHeader(v statsView) {
+	st := v.st
+	mui.Column().Style(style.Width(style.Fill), style.Background(theme.RoleSurface), style.BorderWidth(1), style.BorderColor(theme.RoleBorder),
+		style.Radius(theme.RadiusMd), style.Padding(theme.Space4, 20), style.Gap(14)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(theme.Space3)).Children(func() {
+			heading(func() string { return st().HostName }, theme.TextDisplay)
+			mui.Row().Style(style.Height(theme.SizeTargetMin), style.PaddingX(10), style.Gap(6), style.Align(style.Center),
+				style.Radius(theme.RadiusPill), style.Background(hostingOnFill)).Children(func() {
+				mui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.Background(theme.RoleAccent))
+				mono(func() string {
+					live := "STREAMING"
+					if s := st(); !s.Started.IsZero() {
+						live += " " + formatClock(v.now().Sub(s.Started))
 					}
+					return live
+				}).Style(style.FontSize(theme.TextCaption), style.LetterSpacing(0.04*theme.TextCaption), style.TextColor(theme.RoleAccent))
+			})
+			mui.Spacer()
+			if a.streamWin != nil {
+				button(buttonSecondary, "Bring stream forward", false).OnClick(func() {
+					a.streamWin.OpenStreamWindow(mui.Untrack(st).HostName)
 				})
 			}
-			if st.Profile != nil && st.Profile.DirectDisplay {
-				mui.Row(c).Gap(6).AlignItems(mui.Center).Children(func() {
-					checkMark(c, 12, theme.RoleDirect)
-					capText(c, "direct to display").TextColor(theme.RoleDirect)
+			d := mui.ButtonBase().Label("Disconnect").Style(style.Height(theme.SizeControl), style.PaddingX(theme.Space3),
+				style.Align(style.Center), style.Radius(theme.RadiusSm), style.BorderWidth(1),
+				style.BorderColor(theme.RoleBorder.Mix(theme.RoleFault, 0.55)), style.Cursor(style.CursorPointer),
+				style.Hover(style.Background(theme.RoleFault.Alpha(0.12))))
+			d.Children(func() { label("Disconnect").Style(style.FontWeight(600), style.TextColor(theme.RoleFault)) })
+			d.OnClick(a.disconnect)
+		})
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Align(style.Center), style.Wrap(true)).Children(func() {
+			col := func() style.Color { return signalColor(st().PathKind) }
+			capPill(func() {
+				sliceMeter(func() int { return pathBars(st().PathKind) }, 3, col)
+				label(func() string { return pathLabel(st().PathKind) }).Style(style.FontSize(theme.TextCaption+1), style.FontWeight(500))
+				showText(func() string {
+					if r := st().RTTMs; r > 0 {
+						return fmt.Sprintf("%.2f ms rtt", r)
+					}
+					return ""
+				}, func(t func() string) {
+					capText(t).Style(style.Dynamic(func() style.Attr { return style.TextColor(col()) }))
 				})
-			}
+			})
+			showText(func() string {
+				s := st()
+				if s.Width <= 0 {
+					return ""
+				}
+				res := fmt.Sprintf("%d×%d", s.Width, s.Height)
+				if s.TargetFPS > 0 {
+					res += fmt.Sprintf(" @ %d Hz", s.TargetFPS)
+				}
+				return res
+			}, func(t func() string) { capPill(func() { capText(t) }) })
+			showText(func() string { return formatFormat(st()) }, func(t func() string) { capPill(func() { capText(t) }) })
+			showText(func() string { return st().EncoderGPU }, func(gpu func() string) {
+				capPill(func() {
+					capText(func() string { return shortGPU(gpu()) }).Style(style.TextColor(theme.RoleText))
+					showText(func() string { return st().EncoderAPI }, func(api func() string) {
+						capText(api).Style(style.TextColor(theme.RoleText3))
+					})
+				})
+			})
+			mui.Show(func() bool { p := st().Profile; return p != nil && p.DirectDisplay }, func() {
+				mui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+					checkMark(12, theme.RoleDirect)
+					capText("direct to display").Style(style.TextColor(theme.RoleDirect))
+				})
+			})
 		})
 	})
 }
 
-func (a *App) glassStatPanel(c *mui.Context, st SessionStats) mui.Element {
-	budget := frameBudgetMs(st.TargetFPS)
-	return statPanel(c, "Glass to glass", func() {
-		c.Key("stats-window")
-		segmented(c, "Chart window", &a.stats.window, "60 s", "5 min", "session")
+func (a *App) glassStatPanel(v statsView) mui.Element {
+	st := v.st
+	budget := func() float64 { return frameBudgetMs(st().TargetFPS) }
+	return statPanel("Glass to glass", func() {
+		sel := bound(a.statsWindow, func(i int) {
+			a.stats.window = i
+			a.statsGen.Set(a.statsGen.Peek() + 1)
+		})
+		segmented("Chart window", sel, "60 s", "5 min", "session")
 	}, func() {
-		mui.Row(c).FillWidth().AlignItems(mui.End).Gap(theme.Space5).Children(func() {
-			figure(c, formatMs(st.Total.P50), "ms p50", 48, theme.RoleAccent)
-			mui.Column(c).Gap(2).Margin(0, 0, 6).Children(func() {
-				if st.Total.P99 > 0 {
-					mono(c, formatMs(st.Total.P99)+" ms p99").TextColor(theme.RoleText2)
-				}
-				if budget > 0 {
-					caption(c, fmt.Sprintf("budget %.2f ms at %d Hz", budget, st.TargetFPS))
-				}
+		mui.Row().Style(style.Width(style.Fill), style.Align(style.End), style.Gap(theme.Space5)).Children(func() {
+			figure(func() string { return formatMs(st().Total.P50) }, "ms p50", 48, theme.RoleAccent)
+			mui.Column().Style(style.Gap(2), style.Margin(0, 0, 6)).Children(func() {
+				showText(func() string {
+					if p := st().Total.P99; p > 0 {
+						return formatMs(p) + " ms p99"
+					}
+					return ""
+				}, func(t func() string) { mono(t).Style(style.TextColor(theme.RoleText2)) })
+				showText(func() string {
+					if b := budget(); b > 0 {
+						return fmt.Sprintf("budget %.2f ms at %d Hz", b, st().TargetFPS)
+					}
+					return ""
+				}, func(t func() string) { caption(t) })
 			})
-			mui.Spacer(c)
-			if budget > 0 && st.Total.P50 > 0 {
-				mui.Row(c).Gap(6).AlignItems(mui.Center).Margin(0, 0, 6).Children(func() {
-					if st.Total.P50 <= budget {
-						checkMark(c, 12, theme.RoleDirect)
-						caption(c, "inside one frame").TextColor(theme.RoleDirect)
+			mui.Spacer()
+			mui.DynamicOn(func() int {
+				b, p := budget(), st().Total.P50
+				switch {
+				case b <= 0 || p <= 0:
+					return 0
+				case p <= b:
+					return 1
+				}
+				return 2
+			}, func(k int) {
+				if k == 0 {
+					return
+				}
+				mui.Row().Style(style.Gap(6), style.Align(style.Center), style.Margin(0, 0, 6)).Children(func() {
+					if k == 1 {
+						checkMark(12, theme.RoleDirect)
+						caption("inside one frame").Style(style.TextColor(theme.RoleDirect))
 					} else {
-						caption(c, "over budget").TextColor(theme.RoleFault)
+						caption("over budget").Style(style.TextColor(theme.RoleFault))
 					}
 				})
-			}
+			})
 		})
-		stageBreakdown(c, st)
-		hist := a.stats.tail(statsWindows[a.stats.window])
-		latencyChart(c, hist, budget)
-		mui.Row(c).FillWidth().Children(func() {
-			span := "session start"
-			switch n := statsWindows[a.stats.window]; {
-			case n >= 120:
-				span = fmt.Sprintf("%d min ago", n/60)
-			case n > 0:
-				span = fmt.Sprintf("%d s ago", n)
-			}
-			mono(c, span).FontSize(theme.TextMini).TextColor(theme.RoleText3)
-			mui.Spacer(c)
-			if budget > 0 {
-				mono(c, fmt.Sprintf("--- %.2f ms frame budget", budget)).FontSize(theme.TextMini).TextColor(theme.RoleText3)
-			}
-			mui.Spacer(c)
-			mono(c, "now").FontSize(theme.TextMini).TextColor(theme.RoleText3)
+		stageBreakdown(st)
+		latencyChart(func() []statsSample { return a.liveTail(func() int { return statsWindows[a.statsWindow()] }) }, budget)
+		mui.Row().Style(style.Width(style.Fill)).Children(func() {
+			mono(func() string {
+				switch n := statsWindows[a.statsWindow()]; {
+				case n >= 120:
+					return fmt.Sprintf("%d min ago", n/60)
+				case n > 0:
+					return fmt.Sprintf("%d s ago", n)
+				}
+				return "session start"
+			}).Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3))
+			mui.Spacer()
+			showText(func() string {
+				if b := budget(); b > 0 {
+					return fmt.Sprintf("--- %.2f ms frame budget", b)
+				}
+				return ""
+			}, func(t func() string) { mono(t).Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3)) })
+			mui.Spacer()
+			mono("now").Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3))
 		})
 	})
 }
@@ -313,48 +412,55 @@ func liveStages(st SessionStats) [5]stage {
 
 // stageBreakdown is the stage bar, each segment as wide as its stage's
 // share, with its legend under it in the same proportions.
-func stageBreakdown(c *mui.Context, st SessionStats) {
-	stg := liveStages(st)
-	var sum float64
-	for _, s := range stg {
-		sum += s.ms
+func stageBreakdown(st func() SessionStats) {
+	stg := func() [5]stage { return liveStages(st()) }
+	sum := func() float64 {
+		var s float64
+		for _, x := range stg() {
+			s += x.ms
+		}
+		return s
 	}
-	mui.Box(c).FillWidth().Height(14).Label("Stage times").Draw(func(p *mui.Painter, r mui.Rect) {
-		if sum <= 0 {
+	bar := mui.Box().Label("Stage times").Style(style.Width(style.Fill), style.Height(14))
+	bar.Draw(func(p *mui.Painter, r mui.Rect) {
+		stages, total := mui.Untrack(stg), mui.Untrack(sum)
+		if total <= 0 {
 			p.Fill(r, theme.RoleBorder, 2)
 			return
 		}
 		const gap = 2
-		avail := r.W - gap*float32(len(stg)-1)
+		avail := r.W - gap*float32(len(stages)-1)
 		x := r.X
-		for _, s := range stg {
+		for _, s := range stages {
 			if s.ms <= 0 {
 				continue
 			}
-			w := avail * float32(s.ms/sum)
+			w := avail * float32(s.ms/total)
 			p.Fill(mui.Rect{X: x, Y: r.Y, W: w, H: r.H}, s.col, 2)
 			x += w + gap
 		}
 	})
-	mui.Row(c).FillWidth().Gap(2).Children(func() {
-		for _, s := range stg {
-			if s.ms <= 0 && sum > 0 {
-				continue
-			}
-			mui.Column(c).Grow(float32(max(s.ms, 0.5))).Basis(0).MinWidth(56).Gap(2).Children(func() {
-				caption(c, s.title)
-				mono(c, fmt.Sprintf("%.2f", s.ms))
+	repaintOn(bar, func() { stg() })
+	mui.Row().Style(style.Width(style.Fill), style.Gap(2)).Children(func() {
+		for i := range 5 {
+			ms := func() float64 { return stg()[i].ms }
+			mui.Show(func() bool { return ms() > 0 || sum() <= 0 }, func() {
+				mui.Column().Style(style.Basis(0), style.MinWidth(56), style.Gap(2),
+					style.Grow(func() float32 { return float32(max(ms(), 0.5)) })).Children(func() {
+					caption(stg()[i].title)
+					mono(func() string { return fmt.Sprintf("%.2f", ms()) })
+				})
 			})
 		}
-		mui.Column(c).Shrink(0).AlignItems(mui.End).Gap(2).Children(func() {
-			caption(c, "ms, p50")
-			mono(c, fmt.Sprintf("= %.2f", sum)).TextColor(theme.RoleText2)
+		mui.Column().Style(style.NoShrink(true), style.Align(style.End), style.Gap(2)).Children(func() {
+			caption("ms, p50")
+			mono(func() string { return fmt.Sprintf("= %.2f", sum()) }).Style(style.TextColor(theme.RoleText2))
 		})
 	})
 }
 
 // dashedLine draws a horizontal dashed rule.
-func dashedLine(p *mui.Painter, x0, x1, y float32, col mui.Color) {
+func dashedLine(p *mui.Painter, x0, x1, y float32, col style.Color) {
 	for x := x0; x < x1; x += 6 {
 		p.Line(x, y, min(x+3, x1), y, 1, col)
 	}
@@ -376,24 +482,26 @@ func chartPoints(r mui.Rect, vals []float64, lo, hi float64) [][2]float32 {
 }
 
 // areaChart draws vals as a line over a filled area, with a dashed line at
-// mark when it is above 0.
-func areaChart(c *mui.Context, name string, h float32, vals []float64, mark float64, col mui.Color, fill float32, dot bool) {
-	mui.Box(c).FillWidth().Height(h).Radius(4).Background(theme.RoleWell).Label(name).Draw(func(p *mui.Painter, r mui.Rect) {
+// mark when it is above 0. It draws again as vals and mark change.
+func areaChart(name string, h float32, vals func() []float64, mark func() float64, col style.Color, fill float32, dot bool) {
+	el := mui.Box().Label(name).Style(style.Width(style.Fill), style.Height(h), style.Radius(4), style.Background(theme.RoleWell))
+	el.Draw(func(p *mui.Painter, r mui.Rect) {
+		vs, m := mui.Untrack(vals), mui.Untrack(mark)
 		for i := 1; i <= 3; i++ {
 			y := r.Y + r.H*float32(i)/4
 			p.Line(r.X, y, r.X+r.W, y, 1, theme.RoleBorder.Alpha(0.6))
 		}
-		hi := mark * 1.6
-		for _, v := range vals {
+		hi := m * 1.6
+		for _, v := range vs {
 			hi = math.Max(hi, v*1.15)
 		}
-		if hi <= 0 || len(vals) == 0 {
+		if hi <= 0 || len(vs) == 0 {
 			return
 		}
 		in := mui.Rect{X: r.X, Y: r.Y + 4, W: r.W, H: r.H - 8}
-		pts := chartPoints(in, vals, 0, hi)
-		if mark > 0 {
-			y := chartPoints(in, []float64{mark}, 0, hi)[0][1]
+		pts := chartPoints(in, vs, 0, hi)
+		if m > 0 {
+			y := chartPoints(in, []float64{m}, 0, hi)[0][1]
 			dashedLine(p, r.X, r.X+r.W, y, theme.RoleText3)
 		}
 		if len(pts) > 1 {
@@ -412,6 +520,7 @@ func areaChart(c *mui.Context, name string, h float32, vals []float64, mark floa
 			p.Fill(mui.Rect{X: last[0] - 2.5, Y: last[1] - 2.5, W: 5, H: 5}, col, 2.5)
 		}
 	})
+	repaintOn(el, func() { vals(); mark() })
 }
 
 // downsample keeps at most n values, each the mean of its bucket.
@@ -431,12 +540,15 @@ func downsample(vals []float64, n int) []float64 {
 	return out
 }
 
-func latencyChart(c *mui.Context, hist []statsSample, budget float64) {
-	vals := make([]float64, len(hist))
-	for i, s := range hist {
-		vals[i] = s.latencyMs
-	}
-	areaChart(c, "Glass to glass history", 76, downsample(vals, 300), budget, theme.RoleAccent, 0.13, true)
+func latencyChart(hist func() []statsSample, budget func() float64) {
+	areaChart("Glass to glass history", 76, func() []float64 {
+		h := hist()
+		vals := make([]float64, len(h))
+		for i, s := range h {
+			vals[i] = s.latencyMs
+		}
+		return downsample(vals, 300)
+	}, budget, theme.RoleAccent, 0.13, true)
 }
 
 // frameStats are the mean of the frame times and their jitter: the p95 of
@@ -460,171 +572,206 @@ func frameStats(ft []float64) (mean, jitter float64) {
 // frameBars is how many frames the pacing chart shows.
 const frameBars = 46
 
-func framesStatPanel(c *mui.Context, st SessionStats) mui.Element {
-	return statPanel(c, "Frames & pacing", nil, func() {
-		mui.Row(c).FillWidth().AlignItems(mui.End).Gap(theme.Space5).Children(func() {
-			figure(c, fmt.Sprintf("%.0f", st.FPS), "fps", 48, theme.RoleText)
-			if mean, jitter := frameStats(st.FrameTimesMs); mean > 0 {
-				mui.Column(c).Gap(2).Margin(0, 0, 6).Children(func() {
-					mono(c, fmt.Sprintf("%.2f ms ± %.2f", mean, jitter)).TextColor(theme.RoleText2)
-					caption(c, "frame time, jitter p95")
-				})
-			}
-		})
-		mui.Row(c).FillWidth().Gap(theme.Space3).Children(func() {
-			bad := func(n uint64) mui.Color {
-				if n > 0 {
-					return theme.RoleFault
+// faultIf is the fault colour while n is above 0, else the text's.
+func faultIf(n func() uint64) func() style.Color {
+	return func() style.Color {
+		if n() > 0 {
+			return theme.RoleFault
+		}
+		return theme.RoleText
+	}
+}
+
+func framesStatPanel(v statsView) mui.Element {
+	st := v.st
+	return statPanel("Frames & pacing", nil, func() {
+		mui.Row().Style(style.Width(style.Fill), style.Align(style.End), style.Gap(theme.Space5)).Children(func() {
+			figure(func() string { return fmt.Sprintf("%.0f", st().FPS) }, "fps", 48, theme.RoleText)
+			showText(func() string {
+				if mean, jitter := frameStats(st().FrameTimesMs); mean > 0 {
+					return fmt.Sprintf("%.2f ms ± %.2f", mean, jitter)
 				}
-				return theme.RoleText
-			}
-			counter(c, "Received", fmt.Sprint(st.FramesReceived), theme.RoleText)
-			counter(c, "Dropped", fmt.Sprint(st.FramesDropped), bad(st.FramesDropped))
-			counter(c, "Lost", fmt.Sprint(st.FramesLost), bad(st.FramesLost))
-			counter(c, "Keyframes", fmt.Sprint(st.Keyframes), theme.RoleText)
+				return ""
+			}, func(t func() string) {
+				mui.Column().Style(style.Gap(2), style.Margin(0, 0, 6)).Children(func() {
+					mono(t).Style(style.TextColor(theme.RoleText2))
+					caption("frame time, jitter p95")
+				})
+			})
 		})
-		target := frameBudgetMs(st.TargetFPS)
-		ft := st.FrameTimesMs[max(0, len(st.FrameTimesMs)-frameBars):]
-		mui.Box(c).FillWidth().Height(76).Radius(4).Background(theme.RoleWell).Label("Frame times").Draw(func(p *mui.Painter, r mui.Rect) {
-			if target <= 0 || len(ft) == 0 {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space3)).Children(func() {
+			counter("Received", func() string { return fmt.Sprint(st().FramesReceived) }, fixed(theme.RoleText))
+			counter("Dropped", func() string { return fmt.Sprint(st().FramesDropped) }, faultIf(func() uint64 { return st().FramesDropped }))
+			counter("Lost", func() string { return fmt.Sprint(st().FramesLost) }, faultIf(func() uint64 { return st().FramesLost }))
+			counter("Keyframes", func() string { return fmt.Sprint(st().Keyframes) }, fixed(theme.RoleText))
+		})
+		target := func() float64 { return frameBudgetMs(st().TargetFPS) }
+		ft := func() []float64 { f := st().FrameTimesMs; return f[max(0, len(f)-frameBars):] }
+		chart := mui.Box().Label("Frame times").Style(style.Width(style.Fill), style.Height(76), style.Radius(4), style.Background(theme.RoleWell))
+		chart.Draw(func(p *mui.Painter, r mui.Rect) {
+			t, times := mui.Untrack(target), mui.Untrack(ft)
+			if t <= 0 || len(times) == 0 {
 				return
 			}
-			lo, hi := target*0.7, target*1.45
+			lo, hi := t*0.7, t*1.45
 			const gap = 2
 			w := (r.W - gap*(frameBars-1)) / frameBars
-			x := r.X + (r.W - float32(len(ft))*(w+gap) + gap)
-			for _, v := range ft {
+			x := r.X + (r.W - float32(len(times))*(w+gap) + gap)
+			for _, v := range times {
 				k := math.Min(math.Max((v-lo)/(hi-lo), 0.04), 1)
 				h := float32(k) * (r.H - 4)
 				col := theme.RoleText3.Alpha(0.5)
-				if v > target*1.14 {
+				if v > t*1.14 {
 					col = theme.RoleFault
 				}
 				p.Fill(mui.Rect{X: x, Y: r.Y + r.H - h, W: w, H: h}, col, 0)
 				x += w + gap
 			}
-			y := r.Y + r.H - float32((target-lo)/(hi-lo))*(r.H-4)
+			y := r.Y + r.H - float32((t-lo)/(hi-lo))*(r.H-4)
 			dashedLine(p, r.X, r.X+r.W, y, theme.RoleText3)
 		})
-		mui.Row(c).FillWidth().Children(func() {
-			mono(c, fmt.Sprintf("last %d frames", len(ft))).FontSize(theme.TextMini).TextColor(theme.RoleText3)
-			mui.Spacer(c)
-			if target > 0 {
-				mono(c, fmt.Sprintf("--- %.2f ms", target)).FontSize(theme.TextMini).TextColor(theme.RoleText3)
-			}
-		})
-	})
-}
-
-func (a *App) bitrateStatPanel(c *mui.Context, st SessionStats) mui.Element {
-	return statPanel(c, "Bitrate & rate control", nil, func() {
-		mui.Row(c).FillWidth().AlignItems(mui.End).Children(func() {
-			figure(c, fmt.Sprintf("%.1f", st.BitrateMbps), "Mbps", theme.TextReadout, theme.RoleText)
-			mui.Spacer(c)
-			if st.CeilingMbps > 0 {
-				mui.Column(c).AlignItems(mui.End).Gap(2).Children(func() {
-					mono(c, "cap "+formatMbps(st.CeilingMbps)).TextColor(theme.RoleText2)
-					caption(c, "the most the host accepts here")
-				})
-			}
-		})
-		hist := a.stats.tail(60)
-		vals := make([]float64, len(hist))
-		for i, s := range hist {
-			vals[i] = s.bitrateMbps
-		}
-		areaChart(c, "Bitrate history", 72, vals, st.CeilingMbps, theme.RoleText2, 0.10, false)
-		mui.Row(c).FillWidth().Children(func() {
-			mono(c, "60 s").FontSize(theme.TextMini).TextColor(theme.RoleText3)
-			mui.Spacer(c)
-			if st.CeilingMbps > 0 {
-				mono(c, "--- cap "+formatMbps(st.CeilingMbps)+" Mbps").FontSize(theme.TextMini).TextColor(theme.RoleText3)
-			}
-		})
-	})
-}
-
-func (a *App) lossStatPanel(c *mui.Context, st SessionStats) mui.Element {
-	return statPanel(c, "Packet loss & FEC recovery", nil, func() {
-		mui.Row(c).FillWidth().AlignItems(mui.End).Children(func() {
-			figure(c, fmt.Sprintf("%.2f", st.LossPct), "% lost", theme.TextReadout, theme.RoleText)
-			mui.Spacer(c)
-			pill, col := "nothing unrepaired", theme.RoleDirect
-			if st.FramesLost > 0 {
-				pill, col = fmt.Sprintf("%d unrepaired", st.FramesLost), theme.RoleFault
-			}
-			mui.Row(c).Height(theme.SizeTargetMin).PaddingX(theme.Space2).Gap(6).AlignItems(mui.Center).
-				Radius(theme.RadiusXs).Border(1, theme.RoleBorder.Mix(col, 0.45)).Children(func() {
-				if st.FramesLost == 0 {
-					checkMark(c, 12, col)
+		repaintOn(chart, func() { target(); ft() })
+		mui.Row().Style(style.Width(style.Fill)).Children(func() {
+			mono(func() string { return fmt.Sprintf("last %d frames", len(ft())) }).Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3))
+			mui.Spacer()
+			showText(func() string {
+				if t := target(); t > 0 {
+					return fmt.Sprintf("--- %.2f ms", t)
 				}
-				mono(c, pill).FontSize(theme.TextCaption).TextColor(col)
+				return ""
+			}, func(t func() string) { mono(t).Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3)) })
+		})
+	})
+}
+
+func (a *App) bitrateStatPanel(v statsView) mui.Element {
+	st := v.st
+	ceiling := func() float64 { return st().CeilingMbps }
+	return statPanel("Bitrate & rate control", nil, func() {
+		mui.Row().Style(style.Width(style.Fill), style.Align(style.End)).Children(func() {
+			figure(func() string { return fmt.Sprintf("%.1f", st().BitrateMbps) }, "Mbps", theme.TextReadout, theme.RoleText)
+			mui.Spacer()
+			mui.Show(func() bool { return ceiling() > 0 }, func() {
+				mui.Column().Style(style.Align(style.End), style.Gap(2)).Children(func() {
+					mono(func() string { return "cap " + formatMbps(ceiling()) }).Style(style.TextColor(theme.RoleText2))
+					caption("the most the host accepts here")
+				})
 			})
 		})
-		hist := a.stats.tail(60)
-		mui.Box(c).FillWidth().Height(24).Label("Loss per second").Draw(func(p *mui.Painter, r mui.Rect) {
+		areaChart("Bitrate history", 72, func() []float64 {
+			hist := a.liveTail(fixed(60))
+			vals := make([]float64, len(hist))
+			for i, s := range hist {
+				vals[i] = s.bitrateMbps
+			}
+			return vals
+		}, ceiling, theme.RoleText2, 0.10, false)
+		mui.Row().Style(style.Width(style.Fill)).Children(func() {
+			mono("60 s").Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3))
+			mui.Spacer()
+			showText(func() string {
+				if c := ceiling(); c > 0 {
+					return "--- cap " + formatMbps(c) + " Mbps"
+				}
+				return ""
+			}, func(t func() string) { mono(t).Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3)) })
+		})
+	})
+}
+
+func (a *App) lossStatPanel(v statsView) mui.Element {
+	st := v.st
+	lost := func() uint64 { return st().FramesLost }
+	return statPanel("Packet loss & FEC recovery", nil, func() {
+		mui.Row().Style(style.Width(style.Fill), style.Align(style.End)).Children(func() {
+			figure(func() string { return fmt.Sprintf("%.2f", st().LossPct) }, "% lost", theme.TextReadout, theme.RoleText)
+			mui.Spacer()
+			mui.DynamicOn(lost, func(n uint64) {
+				pill, col := "nothing unrepaired", theme.RoleDirect
+				if n > 0 {
+					pill, col = fmt.Sprintf("%d unrepaired", n), theme.RoleFault
+				}
+				mui.Row().Style(style.Height(theme.SizeTargetMin), style.PaddingX(theme.Space2), style.Gap(6), style.Align(style.Center),
+					style.Radius(theme.RadiusXs), style.BorderWidth(1), style.BorderColor(theme.RoleBorder.Mix(col, 0.45))).Children(func() {
+					if n == 0 {
+						checkMark(12, col)
+					}
+					mono(pill).Style(style.FontSize(theme.TextCaption), style.TextColor(col))
+				})
+			})
+		})
+		hist := func() []statsSample { return a.liveTail(fixed(60)) }
+		ticks := mui.Box().Label("Loss per second").Style(style.Width(style.Fill), style.Height(24))
+		ticks.Draw(func(p *mui.Painter, r mui.Rect) {
+			h := mui.Untrack(hist)
 			const tick, gap = 4, 1
-			x := r.X + r.W - float32(len(hist))*(tick+gap)
-			for _, s := range hist {
-				h, col := float32(4), theme.RoleDirect.Alpha(0.35)
+			x := r.X + r.W - float32(len(h))*(tick+gap)
+			for _, s := range h {
+				ht, col := float32(4), theme.RoleDirect.Alpha(0.35)
 				switch {
 				case s.lost > 0:
-					h, col = 17, theme.RoleFault
+					ht, col = 17, theme.RoleFault
 				case s.lossPct > 1:
-					h, col = 17, theme.RoleRelay
+					ht, col = 17, theme.RoleRelay
 				case s.lossPct > 0.1:
-					h, col = 13, theme.RoleRelay
+					ht, col = 13, theme.RoleRelay
 				case s.lossPct > 0:
-					h, col = 9, theme.RoleRelay
+					ht, col = 9, theme.RoleRelay
 				}
-				p.Fill(mui.Rect{X: x, Y: r.Y + r.H - h, W: tick, H: h}, col, 0)
+				p.Fill(mui.Rect{X: x, Y: r.Y + r.H - ht, W: tick, H: ht}, col, 0)
 				x += tick + gap
 			}
 		})
-		mono(c, "loss per second, last 60 s").FontSize(theme.TextMini).TextColor(theme.RoleText3)
-		divider(c)
-		mui.Row(c).FillWidth().Gap(theme.Space3).Children(func() {
-			counter(c, "Parity", fmt.Sprintf("%.0f %%", st.FECParityPct), theme.RoleText)
-			counter(c, "Repaired", fmt.Sprint(st.FECRepaired), theme.RoleText)
-			col := theme.RoleText
-			if st.FramesLost > 0 {
-				col = theme.RoleFault
-			}
-			counter(c, "Unrepaired", fmt.Sprint(st.FramesLost), col)
+		repaintOn(ticks, func() { hist() })
+		mono("loss per second, last 60 s").Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3))
+		divider()
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space3)).Children(func() {
+			counter("Parity", func() string { return fmt.Sprintf("%.0f %%", st().FECParityPct) }, fixed(theme.RoleText))
+			counter("Repaired", func() string { return fmt.Sprint(st().FECRepaired) }, fixed(theme.RoleText))
+			counter("Unrepaired", func() string { return fmt.Sprint(lost()) }, faultIf(lost))
 		})
 	})
 }
 
-func audioStatPanel(c *mui.Context, st SessionStats) mui.Element {
-	return statPanel(c, "Audio & microphone", nil, func() {
-		figure(c, fmt.Sprintf("%.0f", st.AudioBufMs), "ms buffered", theme.TextReadout, theme.RoleText)
-		divider(c)
+func audioStatPanel(v statsView) mui.Element {
+	st := v.st
+	return statPanel("Audio & microphone", nil, func() {
+		figure(func() string { return fmt.Sprintf("%.0f", st().AudioBufMs) }, "ms buffered", theme.TextReadout, theme.RoleText)
+		divider()
 		row := func(name string, value func()) {
-			mui.Row(c).FillWidth().AlignItems(mui.Center).Children(func() {
-				caption(c, name).Width(88).Shrink(0)
+			mui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
+				caption(name).Style(style.Width(88), style.NoShrink(true))
 				value()
 			})
 		}
-		row("Codec", func() { capText(c, fmt.Sprintf("Opus %d kHz stereo", audio.SampleRate/1000)).TextColor(theme.RoleText) })
-		row("Buffer", func() { capText(c, fmt.Sprintf("%.0f ms", st.AudioBufMs)).TextColor(theme.RoleText) })
+		row("Codec", func() {
+			capText(fmt.Sprintf("Opus %d kHz stereo", audio.SampleRate/1000)).Style(style.TextColor(theme.RoleText))
+		})
+		row("Buffer", func() {
+			capText(func() string { return fmt.Sprintf("%.0f ms", st().AudioBufMs) }).Style(style.TextColor(theme.RoleText))
+		})
 		row("Microphone", func() {
-			mui.Row(c).Gap(6).AlignItems(mui.Center).Shrink(1).Children(func() {
-				live := !st.MicMuted && st.MicDevice != ""
-				mui.Box(c).Size(6, 6).Shrink(0).Draw(func(p *mui.Painter, r mui.Rect) {
-					if live {
+			mui.Row().Style(style.Gap(6), style.Align(style.Center), style.Shrink(1)).Children(func() {
+				live := func() bool { s := st(); return !s.MicMuted && s.MicDevice != "" }
+				dot := mui.Box().Style(style.Width(6), style.Height(6), style.NoShrink(true))
+				dot.Draw(func(p *mui.Painter, r mui.Rect) {
+					if mui.Untrack(live) {
 						p.Fill(r, theme.RoleDirect, 3)
 						return
 					}
-					p.Stroke(r, theme.RoleText3, 3, 1.5)
+					p.Border(r, theme.RoleText3, 1.5, 3)
 				})
-				v := "muted"
-				switch {
-				case st.MicDevice == "" && st.MicHint != "":
-					v = st.MicHint
-				case live:
-					v = st.MicDevice + " · live"
-				}
-				capText(c, v).TextColor(theme.RoleText).Shrink(1)
+				repaintOn(dot, func() { live() })
+				capText(func() string {
+					s := st()
+					switch {
+					case s.MicDevice == "" && s.MicHint != "":
+						return s.MicHint
+					case live():
+						return s.MicDevice + " · live"
+					}
+					return "muted"
+				}).Style(style.TextColor(theme.RoleText), style.Shrink(1))
 			})
 		})
 	})
@@ -680,44 +827,71 @@ func diagnosticsText(st SessionStats) string {
 	return b.String()
 }
 
-func (a *App) diagnostics(c *mui.Context, st SessionStats) {
-	mui.Column(c).FillWidth().Children(func() {
-		divider(c)
-		mui.Row(c).FillWidth().AlignItems(mui.Center).Padding(theme.Space4, 0, 0).Gap(theme.Space4).Children(func() {
-			mono(c, diagnosticsLine(st)).FontSize(theme.TextCaption).TextColor(theme.RoleText3).Shrink(1)
-			mui.Spacer(c)
-			if button(c, buttonSecondary, "Copy diagnostics", false).Height(28).Clicked() {
-				c.Services().WriteClipboard(diagnosticsText(st))
-			}
+func (a *App) diagnostics(c *mui.Context, v statsView) {
+	mui.Column().Style(style.Width(style.Fill)).Children(func() {
+		divider()
+		mui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(theme.Space4, 0, 0), style.Gap(theme.Space4)).Children(func() {
+			mono(func() string { return diagnosticsLine(v.st()) }).Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText3), style.Shrink(1))
+			mui.Spacer()
+			button(buttonSecondary, "Copy diagnostics", false).Style(style.Height(28)).OnClick(func() {
+				c.WriteClipboard(diagnosticsText(a.backend.SessionStats()))
+			})
 		})
 	})
 }
 
-func (a *App) idleStats(c *mui.Context) {
-	mui.Column(c).FillWidth().Margin(0, 0, pageRowGap-theme.Space4).Children(func() {
-		pageHeader(c, "Statistics", "Nothing is streaming right now.", nil)
+// idleKey is what the idle page shows, to make it again when that
+// changes.
+type idleKey struct {
+	last     SessionStats
+	hasLast  bool
+	hosting  HostingState
+	hs       HostSettings
+	displays []DisplayInfo
+	paired   int
+}
+
+func (a *App) idleStats() {
+	c := mui.Current()
+	mui.Column().Style(style.Width(style.Fill), style.Margin(0, 0, pageRowGap-theme.Space4)).Children(func() {
+		pageHeader("Statistics", "Nothing is streaming right now.", nil)
 	})
-	mui.Column(c).FillWidth().MinHeight(320).Padding(theme.Space6).AlignItems(mui.Center).Justify(mui.Center).
-		Gap(theme.Space4).Background(theme.RoleSurface).Border(1, theme.RoleBorder).Radius(theme.RadiusMd).Children(func() {
-		mui.Box(c).Size(420, 112).Draw(func(p *mui.Painter, r mui.Rect) {
+	mui.Column().Style(style.Width(style.Fill), style.MinHeight(320), style.Padding(theme.Space6), style.Align(style.Center), style.Justify(style.Center),
+		style.Gap(theme.Space4), style.Background(theme.RoleSurface), style.BorderWidth(1), style.BorderColor(theme.RoleBorder),
+		style.Radius(theme.RadiusMd)).Children(func() {
+		mui.Box().Style(style.Width(420), style.Height(112)).Draw(func(p *mui.Painter, r mui.Rect) {
 			for i, alpha := range []float32{0.09, 0.12, 0.15} {
 				p.Fill(mui.Rect{X: r.X, Y: r.Y + float32(i*28), W: r.W, H: 20}, theme.RoleText3.Alpha(alpha), 2)
 			}
 			p.Fill(mui.Rect{X: r.X, Y: r.Y + 84, W: 96, H: 20}, theme.RoleText3.Alpha(0.30), 2)
 		})
-		heading(c, "No slices in flight", theme.TextDisplay)
-		label(c, "Start a session and this page fills with glass-to-glass latency, frame pacing, bitrate, loss and audio — made to sit on a second monitor while you play on the first.").
-			TextColor(theme.RoleText3).FixedLineHeight(theme.LeadingBody).TextAlign(mui.Center).MaxWidth(440)
-		if button(c, buttonPrimary, "Go to Hosts", false).Width(132).Height(theme.SizeControlLg).Clicked() {
-			a.screen = ScreenHosts
+		heading("No slices in flight", theme.TextDisplay)
+		label("Start a session and this page fills with glass-to-glass latency, frame pacing, bitrate, loss and audio — made to sit on a second monitor while you play on the first.").
+			Style(style.TextColor(theme.RoleText3), style.FixedLineHeight(theme.LeadingBody), style.TextAlign(style.Center), style.MaxWidth(440))
+		button(buttonPrimary, "Go to Hosts", false).Style(style.Width(132), style.Height(theme.SizeControlLg)).OnClick(func() { a.setScreen(ScreenHosts) })
+	})
+	key := mui.NewMemoFunc(func() idleKey {
+		a.tracks()
+		var k idleKey
+		k.last, k.hasLast = a.backend.LastSession()
+		if k.hosting = a.backend.Hosting(); k.hosting.On {
+			k.hs = a.backend.HostSettings()
+			k.displays = a.backend.Displays()
+			k.paired = len(a.backend.PairedClients())
+		}
+		return k
+	}, func(x, y idleKey) bool { return reflect.DeepEqual(x, y) })
+	gen := mui.NewSignal[uint64](0)
+	mui.WatchFunc(key.Get, func(_, _ idleKey) { gen.Set(gen.Peek() + 1) }, nil)
+	mui.DynamicOn(gen.Get, func(uint64) {
+		k := mui.Untrack(key.Get)
+		if k.hasLast {
+			lastSession(k.last, c.Now())
+		}
+		if k.hosting.On {
+			a.hostingStatus(k)
 		}
 	})
-	if last, ok := a.backend.LastSession(); ok {
-		lastSession(c, last)
-	}
-	if h := a.backend.Hosting(); h.On {
-		a.hostingStatus(c, h)
-	}
 }
 
 // sessionSpan reads when a session ran: "today 18:04 – 18:46".
@@ -736,24 +910,24 @@ func sessionSpan(st SessionStats, now time.Time) string {
 	return s
 }
 
-func lastSession(c *mui.Context, st SessionStats) {
-	mui.Column(c).FillWidth().Background(theme.RoleSurface).Border(1, theme.RoleBorder).Radius(theme.RadiusMd).
-		Padding(theme.Space4, 20).Gap(theme.Space3).Label("Last session").Children(func() {
-		mui.Row(c).FillWidth().Gap(theme.Space3).AlignItems(mui.Center).Children(func() {
-			sectionLabel(c, "Last session")
+func lastSession(st SessionStats, now time.Time) {
+	mui.Column().Label("Last session").Style(style.Width(style.Fill), style.Background(theme.RoleSurface), style.BorderWidth(1),
+		style.BorderColor(theme.RoleBorder), style.Radius(theme.RadiusMd), style.Padding(theme.Space4, 20), style.Gap(theme.Space3)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space3), style.Align(style.Center)).Children(func() {
+			sectionLabel("Last session")
 			who := st.HostName
-			if s := sessionSpan(st, c.Now()); s != "" {
+			if s := sessionSpan(st, now); s != "" {
 				who += " · " + s
 			}
-			mono(c, who).FontSize(12).TextColor(theme.RoleText2)
+			mono(who).Style(style.FontSize(12), style.TextColor(theme.RoleText2))
 		})
 		lane := func(name, value string) {
-			mui.Column(c).Shrink(0).Gap(2).Children(func() {
-				caption(c, name)
-				mono(c, value).FontSize(theme.TextTitle).FixedLineHeight(22)
+			mui.Column().Style(style.NoShrink(true), style.Gap(2)).Children(func() {
+				caption(name)
+				mono(value).Style(style.FontSize(theme.TextTitle), style.FixedLineHeight(22))
 			})
 		}
-		mui.Row(c).FillWidth().Gap(theme.Space5).Justify(mui.SpaceBetween).Wrap().Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space5), style.Justify(style.SpaceBetween), style.Wrap(true)).Children(func() {
 			if !st.Started.IsZero() && !st.Ended.IsZero() {
 				lane("Duration", fmt.Sprintf("%.0f min", st.Ended.Sub(st.Started).Minutes()))
 			}
@@ -770,14 +944,14 @@ func lastSession(c *mui.Context, st SessionStats) {
 }
 
 // hostingStatus is the bar that says this machine is hosting, while it is.
-func (a *App) hostingStatus(c *mui.Context, h HostingState) {
-	hs := a.backend.HostSettings()
+func (a *App) hostingStatus(k idleKey) {
+	h, hs := k.hosting, k.hs
 	name := cmp.Or(hs.Name, a.machineName)
-	mui.Row(c).FillWidth().Background(theme.RoleSurface).Border(1, theme.RoleBorder).Radius(theme.RadiusMd).
-		Padding(theme.Space4, 20).Gap(theme.Space5).AlignItems(mui.Center).Children(func() {
-		mui.Icon(c, theme.IconHosting).Size(theme.SizeRailIcon, theme.SizeRailIcon).TextColor(theme.RoleAccent)
-		mui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(2).Children(func() {
-			label(c, "This "+machineWord(a.goos)+" is hosting").FontSize(14).FontWeight(600)
+	mui.Row().Style(style.Width(style.Fill), style.Background(theme.RoleSurface), style.BorderWidth(1), style.BorderColor(theme.RoleBorder),
+		style.Radius(theme.RadiusMd), style.Padding(theme.Space4, 20), style.Gap(theme.Space5), style.Align(style.Center)).Children(func() {
+		mui.Icon(theme.IconHosting).Style(style.Width(theme.SizeRailIcon), style.Height(theme.SizeRailIcon), style.TextColor(theme.RoleAccent))
+		mui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+			label("This "+machineWord(a.goos)+" is hosting").Style(style.FontSize(14), style.FontWeight(600))
 			who := "waiting for a client"
 			if h.Client != "" {
 				who = "streaming to " + h.Client
@@ -786,26 +960,23 @@ func (a *App) hostingStatus(c *mui.Context, h HostingState) {
 			if h.Using.Control > 0 {
 				parts = append(parts, fmt.Sprintf("%d / %d", h.Using.Control, h.Using.Media))
 			}
-			mono(c, strings.Join(parts, " · ")).FontSize(theme.TextCaption).TextColor(theme.RoleText3).Ellipsis("…")
+			mono(strings.Join(parts, " · ")).Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText3), style.Ellipsis("…"))
 		})
-		mui.Box(c).Width(1).Height(32).Background(theme.RoleBorder)
-		group := func(k, v string) {
-			mui.Column(c).Shrink(0).Gap(2).Children(func() {
-				caption(c, k)
-				mono(c, v).FontSize(12)
+		mui.Box().Style(style.Width(1), style.Height(32), style.Background(theme.RoleBorder))
+		group := func(key, v string) {
+			mui.Column().Style(style.NoShrink(true), style.Gap(2)).Children(func() {
+				caption(key)
+				mono(v).Style(style.FontSize(12))
 			})
 		}
 		if h.Encoder != "" {
 			group("Encoder", h.Encoder)
 		}
-		if d, ok := displayName(a.backend.Displays(), hs.Display); ok {
+		if d, ok := displayName(k.displays, hs.Display); ok {
 			group("Capture", d)
 		}
-		n := len(a.backend.PairedClients())
-		group("Paired", fmt.Sprintf("%d %s", n, plural(n, "device", "devices")))
-		if button(c, buttonSecondary, "Stop hosting", false).Clicked() {
-			a.setHosting(false)
-		}
+		group("Paired", fmt.Sprintf("%d %s", k.paired, plural(k.paired, "device", "devices")))
+		button(buttonSecondary, "Stop hosting", false).OnClick(func() { a.setHosting(false) })
 	})
 }
 

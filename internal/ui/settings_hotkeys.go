@@ -5,18 +5,19 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 )
 
-func (a *App) inputPage(c *mui.Context, f *settingsFrame) {
-	settingsHeader(c, "Input & Hotkeys", "Chords stay on "+a.chordWord()+" so "+a.hostKeysWord()+" keys reach the host. All are yours to change.", nil)
-	columns(c, 568, 320, func() {
-		setPanel(c, "Hotkeys", func() { a.resetAllLink(c) }, func() { a.entries(c, f, "input.hotkeys") })
+func (a *App) inputPage(f *settingsFrame) {
+	settingsHeader("Input & Hotkeys", "Chords stay on "+a.chordWord()+" so "+a.hostKeysWord()+" keys reach the host. All are yours to change.", nil)
+	columns(568, 320, func() {
+		setPanel("Hotkeys", func() { a.resetAllLink() }, func() { a.entries(f, "input.hotkeys") })
 	}, func() {
-		setPanel(c, "Input", nil, func() { a.entries(c, f, "input.syskeys", "input.mouse", "input.swap") })
-		setPanel(c, "Never send these keys", nil, func() { a.entries(c, f, "input.neverSend") })
-		setPanel(c, "What the capture field accepts", nil, func() { a.entries(c, f, "input.rules") })
+		setPanel("Input", nil, func() { a.entries(f, "input.syskeys", "input.mouse", "input.swap") })
+		setPanel("Never send these keys", nil, func() { a.entries(f, "input.neverSend") })
+		setPanel("What the capture field accepts", nil, func() { a.entries(f, "input.rules") })
 	})
 }
 
@@ -40,8 +41,6 @@ type hotkeyEdit struct {
 	// the never-send list's "+ Record a chord" doing so instead.
 	recording HotkeyAction
 	never     bool
-	// focus gives the recording pill the keyboard on the next frame.
-	focus bool
 	// errAction and err are the last chord refused for a hotkey, shown
 	// under its row; neverErr is the never-send list's.
 	errAction HotkeyAction
@@ -49,143 +48,195 @@ type hotkeyEdit struct {
 	neverErr  string
 }
 
-func (e *hotkeyEdit) stop() { e.recording, e.never, e.focus = "", false, false }
+func (e *hotkeyEdit) stop() { e.recording, e.never = "", false }
 
-func (a *App) resetAllLink(c *mui.Context) {
-	if textLink(c, "Reset all to defaults", theme.RoleText3) {
+// keys is the hotkey edit, for a binding: it follows its changes.
+func (a *App) keys() *hotkeyEdit { a.tracks(); return &a.set.keys }
+
+func (a *App) resetAllLink() {
+	textLink("Reset all to defaults", theme.RoleText3, func() {
 		a.set.keys.stop()
 		a.set.keys.err, a.set.keys.errAction = "", ""
 		a.setSettingsErr(a.backend.ResetAllHotkeys())
-	}
+	})
 }
 
 // hotkeyTable is every hotkey with its chord pill and reset: the stream's,
 // then the host's, which fire while Planck is not in front.
-func (a *App) hotkeyTable(c *mui.Context, f *settingsFrame) {
-	keys := a.backend.Hotkeys()
+func (a *App) hotkeyTable(f *settingsFrame) {
+	keys := func() []Hotkey { a.tracks(); return a.backend.Hotkeys() }
 	named := func(h Hotkey) bool { return strings.Contains(strings.ToLower(hotkeyNames[h.Action]), f.query) }
 	// A search that names no hotkey found the table by its other words:
 	// it shows whole.
-	all := !f.searching || !slices.ContainsFunc(keys, named)
-	shown := func(h Hotkey) bool { return all || named(h) }
-	mui.Column(c).FillWidth().Label("Hotkeys").Children(func() {
-		mui.Row(c).FillWidth().Height(28).AlignItems(mui.Center).Gap(theme.Space2).Children(func() {
-			sectionLabel(c, "Action").Grow(1)
-			sectionLabel(c, "Shortcut").Width(150)
-			mui.Box(c).Width(24)
+	shown := func(global bool) func() []Hotkey {
+		return func() []Hotkey {
+			ks := keys()
+			all := !f.searching || !slices.ContainsFunc(ks, named)
+			var out []Hotkey
+			for _, h := range ks {
+				if h.Global == global && (all || named(h)) {
+					out = append(out, h)
+				}
+			}
+			return out
+		}
+	}
+	local, global := shown(false), shown(true)
+	row := func(h Hotkey) {
+		divider()
+		a.hotkeyRow(f, h.Action, func() Hotkey {
+			for _, k := range keys() {
+				if k.Action == h.Action {
+					return k
+				}
+			}
+			return h
 		})
-		headed := false
-		for _, h := range keys {
-			if !shown(h) {
-				continue
-			}
-			if h.Global && !headed {
-				headed = true
-				divider(c)
-				mui.Row(c).FillWidth().Height(28).AlignItems(mui.End).Gap(theme.Space2).Children(func() {
-					sectionLabel(c, "When hosting")
-					caption(c, "these fire even when Planck is not in front")
-				})
-			}
-			divider(c)
-			a.hotkeyRow(c, f, h)
-		}
-		divider(c)
+	}
+	action := func(h Hotkey) HotkeyAction { return h.Action }
+	mui.Column().Label("Hotkeys").Style(style.Width(style.Fill)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Height(28), style.Align(style.Center), style.Gap(theme.Space2)).Children(func() {
+			sectionLabel("Action").Style(style.Grow(1))
+			sectionLabel("Shortcut").Style(style.Width(150))
+			mui.Box().Style(style.Width(24))
+		})
+		mui.For(local, action, row)
+		mui.Show(func() bool { return len(global()) > 0 }, func() {
+			divider()
+			mui.Row().Style(style.Width(style.Fill), style.Height(28), style.Align(style.End), style.Gap(theme.Space2)).Children(func() {
+				sectionLabel("When hosting")
+				caption("these fire even when Planck is not in front")
+			})
+		})
+		mui.For(global, action, row)
+		divider()
 	})
 }
 
-func (a *App) hotkeyRow(c *mui.Context, f *settingsFrame, h Hotkey) {
-	name := hotkeyNames[h.Action]
+func (a *App) hotkeyRow(f *settingsFrame, action HotkeyAction, h func() Hotkey) {
+	name := hotkeyNames[action]
 	e := &a.set.keys
-	mui.Row(c).FillWidth().Height(32).AlignItems(mui.Center).Gap(theme.Space2).Children(func() {
-		f.title(c, name, theme.RoleText)
-		mui.Spacer(c)
-		recording := e.recording == h.Action
-		pill := a.chordPill(c, "Shortcut for "+name, chordLabel(a.goos, h.Chord), recording, 150)
-		if pill.Clicked() && !recording {
-			e.stop()
-			e.recording, e.focus = h.Action, true
-			e.err, e.errAction = "", ""
-		}
-		if recording {
-			action, old := h.Action, h.Chord
-			pill.HandleInput(func(ev mui.InputEvent) bool { return a.hotkeyKey(ev, action, old) })
-			a.holdFocus(pill)
-		}
-		if h.Chord == h.Default {
-			mui.Box(c).Size(24, 24)
-			return
-		}
-		r := mui.ButtonBase(c).Size(24, 24).AlignItems(mui.Center).Justify(mui.Center).Radius(theme.RadiusXs).
-			Label("Reset " + name).Cursor(mui.CursorPointer)
-		col := theme.RoleText3
-		if r.Hovered() {
-			col = theme.RoleText
-		}
-		r.Children(func() { mui.Icon(c, theme.IconReset).Size(14, 14).TextColor(col) })
-		if r.Clicked() {
-			e.stop()
-			e.err, e.errAction = "", ""
-			if err := a.backend.ResetHotkey(h.Action); err != nil {
-				e.err, e.errAction = a.chordRefused(err, h.Chord), h.Action
+	recording := func() bool { return a.keys().recording == action }
+	mui.Row().Style(style.Width(style.Fill), style.Height(32), style.Align(style.Center), style.Gap(theme.Space2)).Children(func() {
+		f.title(name, theme.RoleText)
+		mui.Spacer()
+		pill := a.chordPill("Shortcut for "+name, func() string { return chordLabel(a.goos, h().Chord) }, recording, 150)
+		pill.OnClick(func() {
+			if e.recording == action {
+				return
 			}
-		}
+			e.stop()
+			e.recording = action
+			e.err, e.errAction = "", ""
+			a.bump()
+			pill.Focus(mui.FocusOptions{PreventScroll: true})
+		})
+		pill.OnKey(func(ev mui.KeyEvent) bool {
+			if e.recording != action {
+				return false
+			}
+			return a.hotkeyKey(ev, action, mui.Untrack(h).Chord)
+		})
+		a.holdFocus(pill, func() bool { return e.recording == action })
+		mui.DynamicOn(func() bool { hk := h(); return hk.Chord == hk.Default }, func(atDefault bool) {
+			if atDefault {
+				mui.Box().Style(style.Width(24), style.Height(24))
+				return
+			}
+			r := mui.ButtonBase().Label("Reset "+name).Group().Style(style.Width(24), style.Height(24), style.Align(style.Center),
+				style.Justify(style.Center), style.Radius(theme.RadiusXs), style.Cursor(style.CursorPointer))
+			r.Children(func() {
+				mui.Icon(theme.IconReset).Style(style.Width(14), style.Height(14), style.TextColor(theme.RoleText3),
+					style.GroupHover(style.TextColor(theme.RoleText)))
+			})
+			r.OnClick(func() {
+				e.stop()
+				e.err, e.errAction = "", ""
+				if err := a.backend.ResetHotkey(action); err != nil {
+					e.err, e.errAction = a.chordRefused(err, h().Chord), action
+				}
+				a.bump()
+			})
+		})
 	})
-	if e.errAction == h.Action && e.err != "" {
-		mui.Box(c).FillWidth().MinHeight(18).Children(func() { warningLine(c, e.err) })
+	errText := func() string {
+		if k := a.keys(); k.errAction == action {
+			return k.err
+		}
+		return ""
 	}
+	mui.Show(func() bool { return errText() != "" }, func() {
+		mui.Box().Style(style.Width(style.Fill), style.MinHeight(18)).Children(func() { warningLine(errText) })
+	})
 }
 
-// holdFocus gives the recording pill the keyboard once, and ends the
-// recording when the keyboard leaves it.
-func (a *App) holdFocus(pill mui.Element) {
-	e := &a.set.keys
-	if e.focus {
-		e.focus = false
-		pill.Focus(mui.FocusOptions{PreventScroll: true})
-		return
-	}
-	if pill.FocusLeft() {
-		e.stop()
-	}
+// holdFocus ends the recording when the keyboard leaves the pill.
+func (a *App) holdFocus(pill mui.Element, recording func() bool) {
+	pill.OnFocus(func(on bool) {
+		if !on && recording() {
+			a.set.keys.stop()
+			a.bump()
+		}
+	})
 }
 
 // chordPill is a chord's 24 px pill: the chord, Press keys… while it
 // records, or a dashed Set a shortcut while unbound. It is a button named
 // name.
-func (a *App) chordPill(c *mui.Context, name, chord string, recording bool, width float32) mui.Element {
-	b := mui.ButtonBase(c.Key(name)).Size(width, 24).Shrink(0).AlignItems(mui.Center).Justify(mui.Center).Gap(6).
-		Radius(theme.RadiusXs).Label(name).Cursor(mui.CursorPointer).Focusable()
-	switch {
-	case recording:
-		b.Background(theme.RoleWell).Border(1, theme.RoleAccent).Description("Recording: press keys, Esc to cancel")
-		b.Children(func() {
-			caption(c, "Press keys…").TextColor(theme.RoleText2)
-			mui.Box(c).Size(1, 12).Background(theme.RoleAccent)
-		})
-	case chord == "":
-		b.Draw(func(p *mui.Painter, r mui.Rect) { p.StrokeDashed(r, theme.RoleBorderStrong, theme.RadiusXs, 1) })
-		b.Description("Not set")
-		b.Children(func() { caption(c, "Set a shortcut") })
-	default:
-		edge := theme.RoleBorder
-		if b.Hovered() {
-			edge = theme.RoleBorderStrong
+func (a *App) chordPill(name string, chord func() string, recording func() bool, width float32) mui.Element {
+	unset := func() bool { return !recording() && chord() == "" }
+	set := func() bool { return !recording() && chord() != "" }
+	b := mui.ButtonBase().Label(name).Description(func() string {
+		switch {
+		case recording():
+			return "Recording: press keys, Esc to cancel"
+		case chord() == "":
+			return "Not set"
 		}
-		b.Background(theme.RoleWell).Border(1, edge).Description(chord)
-		b.Children(func() {
-			mono(c, chord).FontSize(theme.TextCaption).LetterSpacing(0.06 * theme.TextCaption)
+		return chord()
+	}).Style(style.Width(width), style.Height(24), style.NoShrink(true), style.Align(style.Center), style.Justify(style.Center),
+		style.Gap(6), style.Radius(theme.RadiusXs), style.Cursor(style.CursorPointer), style.BorderWidth(1),
+		style.BorderColor(style.Transparent),
+		style.When(recording, style.Background(theme.RoleWell), style.BorderColor(theme.RoleAccent)),
+		style.When(set, style.Background(theme.RoleWell), style.BorderColor(theme.RoleBorder),
+			style.Hover(style.BorderColor(theme.RoleBorderStrong))))
+	b.Draw(func(p *mui.Painter, r mui.Rect) {
+		if mui.Untrack(unset) {
+			p.StrokeDashed(r, theme.RoleBorderStrong, theme.RadiusXs, 1)
+		}
+	})
+	repaintOn(b, func() { unset() })
+	b.Children(func() {
+		mui.DynamicOn(func() int {
+			switch {
+			case recording():
+				return 1
+			case chord() == "":
+				return 2
+			}
+			return 0
+		}, func(k int) {
+			switch k {
+			case 1:
+				caption("Press keys…").Style(style.TextColor(theme.RoleText2))
+				mui.Box().Style(style.Width(1), style.Height(12), style.Background(theme.RoleAccent))
+			case 2:
+				caption("Set a shortcut")
+			default:
+				mono(chord).Style(style.FontSize(theme.TextCaption), style.LetterSpacing(0.06*theme.TextCaption))
+			}
 		})
-	}
+	})
+	b.OnKeyUp(func(mui.KeyEvent) bool { return recording() })
 	return b
 }
 
 // chordOf is the chord a key press makes, false for a key Planck has no
 // HID usage for or a modifier on its own.
-func chordOf(ev mui.InputEvent) (string, bool) {
+func chordOf(ev mui.KeyEvent) (string, bool) {
 	u, ok := HIDUsage[ev.Key]
 	if !ok {
-		u, ok = HIDUsage[ev.PhysicalKey]
+		u, ok = HIDUsage[ev.Physical]
 	}
 	if !ok {
 		return "", false
@@ -196,14 +247,12 @@ func chordOf(ev mui.InputEvent) (string, bool) {
 // hotkeyKey takes a key pressed while action's pill records: Esc keeps
 // old, Backspace on its own unbinds it, and any other chord binds it or
 // says why not.
-func (a *App) hotkeyKey(ev mui.InputEvent, action HotkeyAction, old string) bool {
-	if ev.Kind != mui.InputKeyDown {
-		return ev.Kind == mui.InputKeyUp || ev.Kind == mui.InputText
-	}
+func (a *App) hotkeyKey(ev mui.KeyEvent, action HotkeyAction, old string) bool {
 	e := &a.set.keys
 	if ev.Repeat {
 		return true
 	}
+	defer a.bump()
 	switch {
 	case ev.Mods == 0 && ev.Key == mui.KeyEscape:
 		e.stop()
@@ -259,91 +308,88 @@ func (a *App) chordRefused(err error, old string) string {
 }
 
 // swapRow trades Cmd and Ctrl for a host of the other OS family.
-func (a *App) swapRow(c *mui.Context, f *settingsFrame) {
+func (a *App) swapRow(f *settingsFrame) {
 	title, help := "Swap ⌘ and Ctrl on Windows hosts", "⌘C copies on the host instead of Ctrl+C."
 	if a.goos != "darwin" {
 		title, help = "Swap Ctrl and ⌘ on Mac hosts", "Ctrl+C copies on a Mac host as ⌘C."
 	}
-	f.switchRow(c, title, help, &f.s.SwapCmdCtrl)
+	f.sSwitch(title, help, func(s *Settings) *bool { return &s.SwapCmdCtrl })
 }
 
 // neverSendList is the chords kept on this device: a chip each with its
 // remove, and a pill that records one more.
-func (a *App) neverSendList(c *mui.Context, f *settingsFrame) {
-	e := &a.set.keys
-	mui.Column(c).FillWidth().Gap(theme.Space3).Label("Never send these keys").Children(func() {
-		caption(c, "Kept on this "+machineWord(a.goos)+" even in immersive mode: push-to-talk, screenshots, whatever you need locally.").
-			FixedLineHeight(theme.LeadingCaption)
-		mui.Row(c).FillWidth().Wrap().Gap(theme.Space2).AlignItems(mui.Center).Children(func() {
-			for _, chord := range a.backend.NeverSend() {
-				a.neverChip(c, chord)
-			}
+func (a *App) neverSendList(f *settingsFrame) {
+	chords := func() []string { a.tracks(); return a.backend.NeverSend() }
+	mui.Column().Label("Never send these keys").Style(style.Width(style.Fill), style.Gap(theme.Space3)).Children(func() {
+		caption("Kept on this " + machineWord(a.goos) + " even in immersive mode: push-to-talk, screenshots, whatever you need locally.").
+			Style(style.FixedLineHeight(theme.LeadingCaption))
+		mui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(theme.Space2), style.Align(style.Center)).Children(func() {
+			mui.For(chords, func(s string) string { return s }, a.neverChip)
 		})
-		mui.Row(c).FillWidth().Children(func() { a.neverRecord(c) })
-		if e.neverErr != "" {
-			warningLine(c, e.neverErr)
-		}
+		mui.Row().Style(style.Width(style.Fill)).Children(a.neverRecord)
+		errText := func() string { return a.keys().neverErr }
+		mui.Show(func() bool { return errText() != "" }, func() { warningLine(errText) })
 	})
 }
 
 // neverRecord is + Record a chord, or its pill while it records.
-func (a *App) neverRecord(c *mui.Context) {
+func (a *App) neverRecord() {
 	e := &a.set.keys
 	const name = "Record a chord to never send"
-	if e.never {
-		pill := a.chordPill(c, name, "", true, 150)
-		pill.HandleInput(a.neverKey)
-		a.holdFocus(pill)
-		return
-	}
-	b := mui.ButtonBase(c.Key(name)).Height(26).PaddingX(10).AlignItems(mui.Center).Radius(theme.RadiusXs).
-		Label(name).Cursor(mui.CursorPointer)
-	col := theme.RoleText3
-	if b.Hovered() {
-		col = theme.RoleText2
-	}
-	b.Draw(func(p *mui.Painter, r mui.Rect) { p.StrokeDashed(r, theme.RoleBorderStrong, theme.RadiusXs, 1) })
-	b.Children(func() { caption(c, "+ Record a chord").TextColor(col) })
-	if b.Clicked() {
-		e.stop()
-		e.never, e.focus, e.neverErr = true, true, ""
-	}
-}
-
-func (a *App) neverChip(c *mui.Context, chord string) {
-	l := chordLabel(a.goos, chord)
-	mui.Row(c).Height(26).PaddingStart(10).PaddingEnd(4).Gap(4).AlignItems(mui.Center).Radius(theme.RadiusXs).
-		Border(1, theme.RoleBorderStrong).Children(func() {
-		mono(c, l).FontSize(theme.TextCaption).LetterSpacing(0.06 * theme.TextCaption)
-		if closeButton(c, "Send "+l+" to the host again") {
-			a.set.keys.neverErr = ""
-			a.setSettingsErr(a.backend.RemoveNeverSend(chord))
+	recording := func() bool { return a.keys().never }
+	mui.DynamicOn(recording, func(rec bool) {
+		if rec {
+			pill := a.chordPill(name, fixed(""), recording, 150)
+			pill.OnKey(func(ev mui.KeyEvent) bool { return e.never && a.neverKey(ev) })
+			a.holdFocus(pill, func() bool { return e.never })
+			pill.Focus(mui.FocusOptions{PreventScroll: true})
+			return
 		}
+		b := mui.ButtonBase().Label(name).Group().Style(style.Height(26), style.PaddingX(10), style.Align(style.Center),
+			style.Radius(theme.RadiusXs), style.Cursor(style.CursorPointer))
+		b.Draw(func(p *mui.Painter, r mui.Rect) { p.StrokeDashed(r, theme.RoleBorderStrong, theme.RadiusXs, 1) })
+		b.Children(func() {
+			caption("+ Record a chord").Style(style.TextColor(theme.RoleText3), style.GroupHover(style.TextColor(theme.RoleText2)))
+		})
+		b.OnClick(func() {
+			e.stop()
+			e.never, e.neverErr = true, ""
+			a.bump()
+		})
 	})
 }
 
-// closeButton is a chip's 18 px ×; it reports a click.
-func closeButton(c *mui.Context, name string) bool {
-	b := mui.ButtonBase(c).Size(18, 18).AlignItems(mui.Center).Justify(mui.Center).Radius(theme.RadiusXs).
-		Label(name).Cursor(mui.CursorPointer)
-	col := theme.RoleText3
-	if b.Hovered() {
-		col = theme.RoleText
-	}
-	b.Children(func() { mui.Icon(c, theme.IconClose).Size(10, 10).TextColor(col) })
-	return b.Clicked()
+func (a *App) neverChip(chord string) {
+	l := chordLabel(a.goos, chord)
+	mui.Row().Style(style.Height(26), style.PaddingStart(10), style.PaddingEnd(4), style.Gap(4), style.Align(style.Center),
+		style.Radius(theme.RadiusXs), style.BorderWidth(1), style.BorderColor(theme.RoleBorderStrong)).Children(func() {
+		mono(l).Style(style.FontSize(theme.TextCaption), style.LetterSpacing(0.06*theme.TextCaption))
+		closeButton("Send "+l+" to the host again", func() {
+			a.set.keys.neverErr = ""
+			a.setSettingsErr(a.backend.RemoveNeverSend(chord))
+		})
+	})
+}
+
+// closeButton is a chip's 18 px ×, which runs onClick.
+func closeButton(name string, onClick func()) mui.Element {
+	b := mui.ButtonBase().Label(name).Group().Style(style.Width(18), style.Height(18), style.Align(style.Center),
+		style.Justify(style.Center), style.Radius(theme.RadiusXs), style.Cursor(style.CursorPointer))
+	b.Children(func() {
+		mui.Icon(theme.IconClose).Style(style.Width(10), style.Height(10), style.TextColor(theme.RoleText3),
+			style.GroupHover(style.TextColor(theme.RoleText)))
+	})
+	return b.OnClick(onClick)
 }
 
 // neverKey takes a key pressed while the never-send pill records: Esc
 // cancels; any other key, bare or with modifiers, joins the list.
-func (a *App) neverKey(ev mui.InputEvent) bool {
-	if ev.Kind != mui.InputKeyDown {
-		return ev.Kind == mui.InputKeyUp || ev.Kind == mui.InputText
-	}
+func (a *App) neverKey(ev mui.KeyEvent) bool {
 	e := &a.set.keys
 	if ev.Repeat {
 		return true
 	}
+	defer a.bump()
 	if ev.Mods == 0 && ev.Key == mui.KeyEscape {
 		e.stop()
 		e.neverErr = ""
@@ -372,12 +418,12 @@ func (a *App) neverRefused(err error) string {
 
 // captureRules are the rules the chord capture keeps, as the user sees
 // them.
-func (a *App) captureRules(c *mui.Context, f *settingsFrame) {
+func (a *App) captureRules(f *settingsFrame) {
 	clear := "⌫"
 	if a.goos != "darwin" {
 		clear = "Backspace"
 	}
-	mui.Column(c).FillWidth().Gap(theme.Space2).Children(func() {
+	mui.Column().Style(style.Width(style.Fill), style.Gap(theme.Space2)).Children(func() {
 		for _, r := range []string{
 			"At least one modifier. A bare letter is refused.",
 			"Chords the OS owns are refused, with the reason.",
@@ -385,9 +431,9 @@ func (a *App) captureRules(c *mui.Context, f *settingsFrame) {
 			"Esc keeps the old chord, " + clear + " clears it.",
 			"Bound chords stay local even in immersive mode.",
 		} {
-			mui.Row(c).FillWidth().Gap(10).AlignItems(mui.Start).Children(func() {
-				mui.Box(c).Size(3, 16).Shrink(0).Margin(1, 0, 0).Background(theme.RoleBorderStrong)
-				secondary(c, r).FontSize(12).FixedLineHeight(18).Grow(1).Shrink(1)
+			mui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Start)).Children(func() {
+				mui.Box().Style(style.Width(3), style.Height(16), style.NoShrink(true), style.Margin(1, 0, 0), style.Background(theme.RoleBorderStrong))
+				secondary(r).Style(style.FontSize(12), style.FixedLineHeight(18), style.Grow(1), style.Shrink(1))
 			})
 		}
 	})

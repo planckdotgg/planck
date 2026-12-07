@@ -47,22 +47,19 @@ type App struct {
 
 	// rev moves on as the backend or the app's own state changes: every
 	// binding that reads either reads it first. bump moves it on.
-	rev                                          *mui.Signal[uint64]
-	telM                                         *mui.Memo[Telemetry]
-	hostsM                                       *mui.Memo[[]HostInfo]
-	pairM                                        *mui.Memo[PairState]
-	hostingM                                     *mui.Memo[HostingState]
-	settingsM                                    *mui.Memo[Settings]
-	quickConnect, pin, renameText, hostNameDraft *mui.Signal[string]
+	rev                           *mui.Signal[uint64]
+	telM                          *mui.Memo[Telemetry]
+	hostsM                        *mui.Memo[[]HostInfo]
+	pairM                         *mui.Memo[PairState]
+	hostingM                      *mui.Memo[HostingState]
+	settingsM                     *mui.Memo[Settings]
+	quickConnect, pin, renameText *mui.Signal[string]
 
 	// Main-thread state, written only by handlers, which bump rev.
 	screen Screen
-	// fpMatch is whether the user ticked that the fingerprints match;
-	// pairFailed whether the request was seen failed, whose code the
-	// cells then cleared.
-	fpMatch    bool
-	pairFailed bool
-	streaming  bool
+	// fpMatch is whether the user ticked that the fingerprints match.
+	fpMatch   *mui.Signal[bool]
+	streaming bool
 	// ovl is the stream overlay.
 	ovl overlay
 	// ovlLive is set once the overlay began for the live stream.
@@ -77,14 +74,12 @@ type App struct {
 	renameOpen bool
 	renameErr  string
 	// removing is the HostID whose card asks to confirm its removal.
-	removing   string
-	removeErr  string
-	focusQuick bool
-	// hostNameFocused is whether the Host name field has the focus, while
-	// hostNameDraft follows it; it is saved on Enter or when the focus
-	// leaves.
-	hostNameFocused bool
-	machineName     string
+	removing  string
+	removeErr string
+	// quickIn is the Quick connect field, which the empty grid's link
+	// focuses.
+	quickIn     *mui.TextInputElement
+	machineName string
 	// ovScope is whose stream format Settings edits; drafts are its
 	// text fields.
 	ovScope overrideScope
@@ -95,6 +90,8 @@ type App struct {
 	cal calibrateUI
 	// stats keeps the Statistics page's charts, a sample a second.
 	stats statsHistory
+	// statsGen moves on with each sample kept, for the charts.
+	statsGen *mui.Signal[uint64]
 
 	mu sync.Mutex
 	// ctx is the launcher's context, to post changes to from other
@@ -141,7 +138,8 @@ func NewApp(backend Backend) *App {
 	a.quickConnect = mui.NewSignal("")
 	a.pin = mui.NewSignal("")
 	a.renameText = mui.NewSignal("")
-	a.hostNameDraft = mui.NewSignal("")
+	a.fpMatch = mui.NewSignal(false)
+	a.statsGen = mui.NewSignal[uint64](0)
 	a.initSettingsState()
 	backend.Subscribe(a.Notify)
 	return a
@@ -268,10 +266,6 @@ func (a *App) OnOverlayChange(fn func(OverlayState)) {
 
 // setScreen shows a rail destination. Handlers only.
 func (a *App) setScreen(s Screen) {
-	if a.screen == ScreenSettings && s != ScreenSettings {
-		// Ports left open elsewhere are tested again when Settings returns.
-		a.set.portsShownAt = 0
-	}
 	a.screen = s
 	a.bump()
 }
@@ -307,6 +301,7 @@ func (a *App) View() {
 		a.mu.Unlock()
 	})
 	a.follow(c, false)
+	a.sampleEverySecond(c)
 	mui.DynamicOn(func() bool { return a.streamWin == nil && a.inStream() }, func(stream bool) {
 		if stream {
 			a.streamScreen(false)
@@ -427,7 +422,8 @@ func (a *App) step(c *mui.Context, stream bool) {
 	changed := a.streaming != tel.Connected
 	a.streaming = tel.Connected
 	if toHosts {
-		a.screen, a.fpMatch = ScreenHosts, false
+		a.screen = ScreenHosts
+		a.fpMatch.Set(false)
 		a.pin.Set("")
 	}
 	if split && !tel.Connected && connecting == "" && !pairBusy && a.streamWin.StreamWindowOpen() {
@@ -497,7 +493,8 @@ func (a *App) startConnect(target, name string, window bool) {
 		a.post(func() {
 			if toPairing {
 				// Hosts, on the pairing request Connect asked for.
-				a.screen, a.fpMatch = ScreenHosts, false
+				a.screen = ScreenHosts
+				a.fpMatch.Set(false)
 				a.pin.Set("")
 			}
 		})
@@ -609,7 +606,8 @@ func (a *App) pairing(step func(ctx context.Context) error) {
 		a.mu.Unlock()
 		a.post(func() {
 			if toHosts {
-				a.screen, a.fpMatch = ScreenHosts, false
+				a.screen = ScreenHosts
+				a.fpMatch.Set(false)
 				a.pin.Set("")
 			}
 		})

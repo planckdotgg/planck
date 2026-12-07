@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 )
@@ -50,8 +51,8 @@ func shortFingerprint(fp string) string {
 	return fp[:4] + "…" + fp[len(fp)-4:]
 }
 
-// pairView is where a frame of Hosts shows the pairing request: the panel
-// under Quick connect for a PIN, or the host's card for a tailnet peer.
+// pairView is where Hosts shows the pairing request: the panel under
+// Quick connect for a PIN, or the host's card for a tailnet peer.
 type pairView struct {
 	p    PairState
 	busy bool
@@ -83,24 +84,32 @@ func (v pairView) waiting(id string) bool {
 	return v.open() && !v.p.TailscaleSameUser && v.hostID == id
 }
 
-func (a *App) pairingView(hosts []HostInfo) pairView {
-	a.mu.Lock()
-	busy := a.pairBusy
-	a.mu.Unlock()
-	v := pairView{p: a.backend.Pairing(), busy: busy}
+// pairingView is where the request shows now. Bindings read it.
+func (a *App) pairingView() pairView {
+	v := pairView{p: a.pairState(), busy: locked(a, func() bool { return a.pairBusy })}
 	if !v.open() {
 		return v
 	}
+	hosts := a.hosts()
 	if i := slices.IndexFunc(hosts, func(h HostInfo) bool { return pairsWith(h, v.p) }); i >= 0 {
 		v.hostID = hosts[i].ID
 	}
-	// A new failure clears the cells once.
-	failed := v.p.Status == PairFailed
-	if failed && !a.pairFailed {
-		a.pin = ""
-	}
-	a.pairFailed = failed
 	return v
+}
+
+// followPairing keeps the PIN field to six digits, and clears it once as
+// a request fails.
+func (a *App) followPairing() {
+	mui.Watch(a.pin.Get, func(v, _ string) {
+		if c := cleanPIN(v); c != v {
+			a.pin.Set(c)
+		}
+	})
+	mui.Watch(func() bool { return a.pairState().Status == PairFailed }, func(failed, was bool) {
+		if failed && !was {
+			a.pin.Set("")
+		}
+	})
 }
 
 // pairsWith: h is the host the request is for, by address or name.
@@ -116,237 +125,273 @@ func pairsWith(h HostInfo, p PairState) bool {
 }
 
 func (a *App) cancelPairing() {
-	a.pin, a.fpMatch = "", false
+	a.pin.Set("")
+	a.fpMatch.Set(false)
 	a.backend.CancelPairing()
+	a.bump()
 }
 
 // sectionLabel is a panel's head: mono 10 in caps, tracked out.
-func sectionLabel(c *mui.Context, s string) mui.Element {
-	return mui.Text(c, strings.ToUpper(s)).Font(theme.FontMono).FontSize(theme.TextMini).
-		LetterSpacing(0.08 * theme.TextMini).TextColor(theme.RoleText3).SingleLine()
+func sectionLabel(s string) mui.Element {
+	return mui.Text(strings.ToUpper(s)).Style(style.Font(theme.FontMono), style.FontSize(theme.TextMini),
+		style.LetterSpacing(0.08*theme.TextMini), style.TextColor(theme.RoleText3), style.SingleLine(true))
 }
 
 // pairingPanel opens under Quick connect while a host waits for its PIN.
-func (a *App) pairingPanel(c *mui.Context, v pairView) {
-	p := v.p
-	mui.Row(c).FillWidth().Background(theme.RoleSurface).Border(1, theme.RoleBorderStrong).
-		Radius(theme.RadiusMd).Clip().AlignItems(mui.Stretch).Label("Pairing with " + p.HostName).Children(func() {
-		mui.Box(c).Absolute().Left(theme.Space5).Top(0).Size(28, 2).Background(theme.RoleAccent)
-		if p.TailscaleSameUser {
-			a.tailnetPairColumn(c, v)
+// It is made anew for each request: v is the request as it opened, and
+// what changes while it is open is read from the backend.
+func (a *App) pairingPanel(tailnet bool) {
+	p := a.pairState
+	mui.Row().Label(func() string { return "Pairing with " + p().HostName }).Style(style.Width(style.Fill),
+		style.Background(theme.RoleSurface), style.BorderWidth(1), style.BorderColor(theme.RoleBorderStrong),
+		style.Radius(theme.RadiusMd), style.Overflow(style.Clip), style.Align(style.Stretch)).Children(func() {
+		mui.Box().Style(style.Position(style.Absolute), style.Left(theme.Space5), style.Top(0), style.Width(28),
+			style.Height(2), style.Background(theme.RoleAccent))
+		if tailnet {
+			a.tailnetPairColumn()
 			return
 		}
-		a.pinColumn(c, v)
-		if lines := fingerprintLines(p.Fingerprint); len(lines) > 0 {
-			mui.Box(c).Width(1).Background(theme.RoleBorder)
-			a.fingerprintColumn(c, p, lines)
-		}
+		a.pinColumn()
+		mui.DynamicOn(func() string { return p().Fingerprint }, func(fp string) {
+			if lines := fingerprintLines(fp); len(lines) > 0 {
+				mui.Box().Style(style.Width(1), style.Background(theme.RoleBorder))
+				a.fingerprintColumn(lines)
+			}
+		})
 	})
 }
 
-func (a *App) pinColumn(c *mui.Context, v pairView) {
-	p := v.p
-	mui.Column(c).Grow(1).Basis(0).Padding(20, theme.Space5).Gap(theme.Space4).Children(func() {
-		a.pairStatusRow(c, p)
-		mui.Column(c).Gap(2).Children(func() {
-			label(c, "Enter the six digits on "+p.HostName+"’s screen").FontSize(theme.TextTitle).
-				FixedLineHeight(theme.LeadingTitle).FontWeight(600)
-			caption(c, p.HostName+" shows the code in Settings → Host while it hosts.").FontSize(12)
-		})
-		mui.Row(c).FillWidth().AlignItems(mui.End).Gap(theme.Space4).Children(func() {
-			a.pinCells(c)
-		})
+// pairNote is the line under a request: checking, or why it failed.
+func (a *App) pairNote() {
+	note := func() (string, bool) {
+		v := a.pairingView()
 		switch {
-		case v.busy || p.Status == PairVerifying:
-			caption(c, "Checking with "+p.HostName+"…").TextColor(theme.RoleText2)
-		case p.Status == PairFailed && p.Error != "":
-			caption(c, p.Error).TextColor(theme.RoleFault)
+		case v.busy || v.p.Status == PairVerifying:
+			return "Checking with " + v.p.HostName + "…", false
+		case v.p.Status == PairFailed && v.p.Error != "":
+			return v.p.Error, true
 		}
-		mui.Row(c).FillWidth().Gap(theme.Space2).AlignItems(mui.Center).Children(func() {
-			ready := len(a.pin) == pinLength && (p.Fingerprint == "" || a.fpMatch) && !v.busy
-			b := button(c, buttonPrimary, "Pair & connect", false).Width(168).Height(theme.SizeControlLg).Disabled(!ready)
-			if b.Clicked() && ready {
-				a.submitPIN()
+		return "", false
+	}
+	mui.Show(func() bool { s, _ := note(); return s != "" }, func() {
+		caption(func() string { s, _ := note(); return s }).Style(style.Dynamic(func() style.Attr {
+			if _, fault := note(); fault {
+				return style.TextColor(theme.RoleFault)
 			}
-			if button(c, buttonSecondary, "Cancel", false).Width(92).Height(theme.SizeControlLg).Clicked() {
-				a.cancelPairing()
-			}
-			mui.Spacer(c)
+			return style.TextColor(theme.RoleText2)
+		}))
+	})
+}
+
+// pinReady: six digits, the fingerprints ticked as matching where there
+// is one, and no request on the way.
+func (a *App) pinReady() bool {
+	v := a.pairingView()
+	return len(a.pin.Get()) == pinLength && (v.p.Fingerprint == "" || a.fpMatch.Get()) && !v.busy
+}
+
+func (a *App) pinColumn() {
+	host := func() string { return a.pairState().HostName }
+	mui.Column().Style(style.Grow(1), style.Basis(0), style.Padding(20, theme.Space5), style.Gap(theme.Space4)).Children(func() {
+		a.pairStatusRow()
+		mui.Column().Style(style.Gap(2)).Children(func() {
+			label(func() string { return "Enter the six digits on " + host() + "’s screen" }).Style(style.FontSize(theme.TextTitle),
+				style.FixedLineHeight(theme.LeadingTitle), style.FontWeight(600))
+			caption(func() string { return host() + " shows the code in Settings → Host while it hosts." }).Style(style.FontSize(12))
+		})
+		mui.Row().Style(style.Width(style.Fill), style.Align(style.End), style.Gap(theme.Space4)).Children(func() {
+			a.pinCells()
+		})
+		a.pairNote()
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Align(style.Center)).Children(func() {
+			button(buttonPrimary, "Pair & connect", false).Disabled(func() bool { return !a.pinReady() }).
+				Style(style.Width(168), style.Height(theme.SizeControlLg)).
+				OnClick(func() {
+					if a.pinReady() {
+						a.submitPIN()
+					}
+				})
+			button(buttonSecondary, "Cancel", false).Style(style.Width(92), style.Height(theme.SizeControlLg)).OnClick(a.cancelPairing)
+			mui.Spacer()
 			paste := "Ctrl+V"
 			if a.goos == "darwin" {
 				paste = "⌘V"
 			}
-			caption(c, "Esc cancels. Paste a code with "+paste+" to fill all six cells.").MaxWidth(188)
+			caption("Esc cancels. Paste a code with " + paste + " to fill all six cells.").Style(style.MaxWidth(188))
 		})
 	})
 }
 
 func (a *App) submitPIN() {
-	pin := a.pin
+	pin := a.pin.Peek()
 	a.pairing(func(ctx context.Context) error { return a.backend.SubmitPIN(ctx, pin) })
 }
 
 // pairStatusRow names the host and the route to it.
-func (a *App) pairStatusRow(c *mui.Context, p PairState) {
-	mui.Row(c).FillWidth().Height(20).Gap(theme.Space3).AlignItems(mui.Center).Children(func() {
-		mui.Box(c).PaddingX(6).Height(18).AlignItems(mui.Center).Justify(mui.Center).
-			Radius(theme.RadiusXs).Border(1, theme.RoleBorderStrong).Children(func() {
-			mono(c, "PAIRING").FontSize(theme.TextMini).LetterSpacing(0.08 * theme.TextMini).TextColor(theme.RoleText2)
+func (a *App) pairStatusRow() {
+	p := a.pairState
+	mui.Row().Style(style.Width(style.Fill), style.Height(20), style.Gap(theme.Space3), style.Align(style.Center)).Children(func() {
+		mui.Box().Style(style.PaddingX(6), style.Height(18), style.Align(style.Center), style.Justify(style.Center),
+			style.Radius(theme.RadiusXs), style.BorderWidth(1), style.BorderColor(theme.RoleBorderStrong)).Children(func() {
+			mono("PAIRING").Style(style.FontSize(theme.TextMini), style.LetterSpacing(0.08*theme.TextMini), style.TextColor(theme.RoleText2))
 		})
-		who := p.HostName
-		if p.Address != "" && p.Address != p.HostName {
-			who += " · " + p.Address
-		}
-		mono(c, who).FontSize(12).TextColor(theme.RoleText2).Shrink(1)
-		mui.Spacer(c)
+		mono(func() string {
+			who := p().HostName
+			if a := p().Address; a != "" && a != who {
+				who += " · " + a
+			}
+			return who
+		}).Style(style.FontSize(12), style.TextColor(theme.RoleText2), style.Shrink(1))
+		mui.Spacer()
 		// Discovery measured the route only when it timed the round trip.
-		if p.RTTMs > 0 {
-			col := signalColor(p.PathKind)
-			sliceMeter(c, pathBars(p.PathKind), 3, col)
-			mono(c, pathLabel(p.PathKind)+" · "+formatMs(p.RTTMs)+" ms").FontSize(12).TextColor(col)
-		}
+		mui.Show(func() bool { return p().RTTMs > 0 }, func() {
+			col := func() style.Color { return signalColor(p().PathKind) }
+			sliceMeter(func() int { return pathBars(p().PathKind) }, 3, col)
+			mono(func() string { return pathLabel(p().PathKind) + " · " + formatMs(p().RTTMs) + " ms" }).
+				Style(style.FontSize(12), style.TextColor(col))
+		})
 	})
 }
 
 // pinCells draws six cells over one field that takes the digits, typed or
 // pasted.
-func (a *App) pinCells(c *mui.Context) {
+func (a *App) pinCells() {
 	const cellW, cellH, gap = 56, 60, 10
-	mui.Box(c).Size(6*cellW+5*gap, cellH).Shrink(0).Children(func() {
-		in := mui.TextInputBase(c.Key("pin"), &a.pin).Absolute().Left(0).Top(0).Size(6*cellW+5*gap, cellH).
-			Label("PIN").TextColor(mui.Color{}).CaretColor(mui.Color{}).
-			OnShortcut(0, mui.KeyEscape, a.cancelPairing)
-		a.pin = cleanPIN(a.pin)
-		if in.Submitted() && len(a.pin) == pinLength && (a.backend.Pairing().Fingerprint == "" || a.fpMatch) {
-			a.submitPIN()
-		}
-		focused := in.Focused()
-		mui.Row(c).Gap(gap).IgnoreInput(true).Children(func() {
+	mui.Box().Style(style.Width(6*cellW+5*gap), style.Height(cellH), style.NoShrink(true)).Children(func() {
+		in := mui.TextInputBase(a.pin).OnSubmit(func() {
+			if a.pinReady() {
+				a.submitPIN()
+			}
+		})
+		in.Label("PIN").OnShortcut(0, mui.KeyEscape, a.cancelPairing).Style(style.Position(style.Absolute),
+			style.Left(0), style.Top(0), style.Width(6*cellW+5*gap), style.Height(cellH),
+			style.TextColor(style.Transparent), style.CaretColor(style.Transparent))
+		mui.Row().IgnoreInput(true).Style(style.Gap(gap)).Children(func() {
 			for i := range pinLength {
-				cell := mui.Box(c).Size(cellW, cellH).Radius(theme.RadiusSm).Background(theme.RoleWell).
-					AlignItems(mui.Center).Justify(mui.Center)
-				edge := theme.RoleBorder
-				caret := focused && i == len(a.pin)
-				if caret {
-					edge = theme.RoleBorderStrong
-				}
-				cell.Border(1, edge).Children(func() {
-					if i < len(a.pin) {
-						mui.Text(c, a.pin[i:i+1]).Font(theme.FontMono).FontSize(28).FixedLineHeight(32).
-							FontWeight(500).TextColor(theme.RoleText)
-					} else if caret {
-						mui.Box(c).Size(2, 30).Background(theme.RoleAccent)
+				digit := func() string {
+					if p := a.pin.Get(); i < len(p) {
+						return p[i : i+1]
 					}
+					return ""
+				}
+				caret := func() bool { return in.Focused() && i == len(a.pin.Get()) }
+				mui.Box().Style(style.Width(cellW), style.Height(cellH), style.Radius(theme.RadiusSm),
+					style.Background(theme.RoleWell), style.Align(style.Center), style.Justify(style.Center),
+					style.BorderWidth(1), style.BorderColor(theme.RoleBorder),
+					style.When(caret, style.BorderColor(theme.RoleBorderStrong))).Children(func() {
+					mui.Text(digit).Style(style.Font(theme.FontMono), style.FontSize(28), style.FixedLineHeight(32),
+						style.FontWeight(500), style.TextColor(theme.RoleText))
+					mui.Show(caret, func() {
+						mui.Box().Style(style.Width(2), style.Height(30), style.Background(theme.RoleAccent))
+					})
 				})
 			}
 		})
 	})
 }
 
-func (a *App) fingerprintColumn(c *mui.Context, p PairState, lines []string) {
-	mui.Column(c).Width(404).Shrink(0).Padding(20, theme.Space5).Gap(theme.Space3).Children(func() {
-		sectionLabel(c, "Host fingerprint · SHA-256")
-		mui.Column(c).FillWidth().Padding(10, theme.Space3).Background(theme.RoleWell).Border(1, theme.RoleBorder).
-			Radius(theme.RadiusSm).Gap(0).Label("Host fingerprint").Children(func() {
+func (a *App) fingerprintColumn(lines []string) {
+	mui.Column().Style(style.Width(404), style.NoShrink(true), style.Padding(20, theme.Space5), style.Gap(theme.Space3)).Children(func() {
+		sectionLabel("Host fingerprint · SHA-256")
+		mui.Column().Label("Host fingerprint").Style(style.Width(style.Fill), style.Padding(10, theme.Space3),
+			style.Background(theme.RoleWell), style.BorderWidth(1), style.BorderColor(theme.RoleBorder),
+			style.Radius(theme.RadiusSm), style.Gap(0)).Children(func() {
 			for _, l := range lines {
-				mono(c, l).FontSize(theme.TextCaption + 1).FixedLineHeight(theme.LeadingBody).LetterSpacing(0.04 * 12)
+				mono(l).Style(style.FontSize(theme.TextCaption+1), style.FixedLineHeight(theme.LeadingBody), style.LetterSpacing(0.04*12))
 			}
 		})
-		caption(c, p.HostName+" shows the same characters. If they differ, cancel — something is sitting between you.").
-			FontSize(12).FixedLineHeight(18)
-		a.matchCheck(c)
-		divider(c)
-		mui.Row(c).FillWidth().Gap(theme.Space2).AlignItems(mui.Start).Children(func() {
-			sliceMeter(c, 3, 3, theme.RoleDirect).Margin(3, 0, 0)
-			caption(c, "Devices on your own tailnet skip the code: Planck checks the Tailscale identity instead.").
-				Grow(1).Shrink(1)
+		caption(func() string {
+			return a.pairState().HostName + " shows the same characters. If they differ, cancel — something is sitting between you."
+		}).Style(style.FontSize(12), style.FixedLineHeight(18))
+		a.matchCheck()
+		divider()
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Align(style.Start)).Children(func() {
+			sliceMeter(fixed(3), 3, fixed(theme.RoleDirect)).Style(style.Margin(3, 0, 0))
+			caption("Devices on your own tailnet skip the code: Planck checks the Tailscale identity instead.").
+				Style(style.Grow(1), style.Shrink(1))
 		})
 	})
 }
 
 // matchCheck is the tick that the fingerprints match, which a PIN pairing
 // needs before it can go.
-func (a *App) matchCheck(c *mui.Context) {
-	cb := mui.CheckboxBase(c.Key("fp-match"), &a.fpMatch).Label("They match on both screens").
-		Gap(10).AlignItems(mui.Center).Cursor(mui.CursorPointer)
-	on := a.fpMatch
+func (a *App) matchCheck() {
+	cb := mui.CheckboxBase(a.fpMatch).Label("They match on both screens").Style(style.Direction(style.Horizontal),
+		style.Gap(10), style.Align(style.Center), style.Cursor(style.CursorPointer))
 	cb.Children(func() {
-		mui.Box(c).Size(18, 18).Shrink(0).Draw(func(p *mui.Painter, r mui.Rect) {
-			p.Stroke(r, theme.RoleDirect, theme.RadiusXs, 1.5)
-			if on {
+		box := mui.Box().Style(style.Width(18), style.Height(18), style.NoShrink(true))
+		box.Draw(func(p *mui.Painter, r mui.Rect) {
+			p.Border(r, theme.RoleDirect, 1.5, theme.RadiusXs)
+			if a.fpMatch.Peek() {
 				p.StrokePolyline([][2]float32{{r.X + 4.5, r.Y + 9.5}, {r.X + 7.5, r.Y + 12.5}, {r.X + 13.5, r.Y + 5.5}}, 1.5, theme.RoleDirect)
 			}
 		})
-		label(c, "They match on both screens").FontWeight(500)
+		repaintOn(box, func() { a.fpMatch.Get() })
+		label("They match on both screens").Style(style.FontWeight(500))
 	})
 }
 
 // tailnetPairColumn is the panel's body for a tailnet peer with no card.
-func (a *App) tailnetPairColumn(c *mui.Context, v pairView) {
-	p := v.p
-	mui.Column(c).Grow(1).Padding(20, theme.Space5).Gap(theme.Space3).Children(func() {
-		a.pairStatusRow(c, p)
-		trustLine(c)
-		a.trustMeta(c, p)
-		a.trustStatus(c, v)
-		mui.Row(c).Gap(theme.Space2).Children(func() {
-			a.trustActions(c, v, func(e mui.Element) mui.Element { return e.Width(168) })
+func (a *App) tailnetPairColumn() {
+	mui.Column().Style(style.Grow(1), style.Padding(20, theme.Space5), style.Gap(theme.Space3)).Children(func() {
+		a.pairStatusRow()
+		trustLine()
+		a.trustMeta()
+		a.pairNote()
+		mui.Row().Style(style.Gap(theme.Space2)).Children(func() {
+			a.trustActions(style.Width(168))
 		})
 	})
 }
 
 // trustBody swaps a tailnet peer's card body: its name, the identity that
 // lets it pair with no code, and the choice.
-func (a *App) trustBody(c *mui.Context, h HostInfo, v pairView) {
-	mui.Column(c).FillWidth().Height(cardSize - plateHeight).Shrink(0).Padding(theme.Space3).Gap(2).Children(func() {
-		heading(c, h.Name, theme.TextHeading).FixedLineHeight(theme.LeadingHeading).SingleLine().FillWidth()
-		trustLine(c)
-		a.trustMeta(c, v.p)
-		mui.Spacer(c)
-		a.trustStatus(c, v)
-		mui.Row(c).FillWidth().Gap(theme.Space2).Children(func() {
-			a.trustActions(c, v, func(e mui.Element) mui.Element { return e.Grow(1) })
+func (a *App) trustBody(name func() string) {
+	mui.Column().Style(style.Width(style.Fill), style.Height(cardSize-plateHeight), style.NoShrink(true),
+		style.Padding(theme.Space3), style.Gap(2)).Children(func() {
+		heading(name, theme.TextHeading).Style(style.FixedLineHeight(theme.LeadingHeading), style.SingleLine(true), style.Width(style.Fill))
+		trustLine()
+		a.trustMeta()
+		mui.Spacer()
+		a.pairNote()
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2)).Children(func() {
+			a.trustActions(style.Grow(1))
 		})
 	})
 }
 
-func trustLine(c *mui.Context) {
-	mui.Row(c).Gap(6).AlignItems(mui.Center).Children(func() {
-		mui.Icon(c, theme.IconShieldCheck).Size(18, 18).TextColor(theme.RoleDirect)
-		mono(c, "your tailnet · no code").FontSize(theme.TextCaption).FontWeight(500).TextColor(theme.RoleDirect)
+func trustLine() {
+	mui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+		mui.Icon(theme.IconShieldCheck).Style(style.Width(18), style.Height(18), style.TextColor(theme.RoleDirect))
+		mono("your tailnet · no code").Style(style.FontSize(theme.TextCaption), style.FontWeight(500), style.TextColor(theme.RoleDirect))
 	})
 }
 
-func (a *App) trustMeta(c *mui.Context, p PairState) {
-	var parts []string
-	if u := a.backend.Tailnet().User; u != "" {
-		parts = append(parts, u)
+func (a *App) trustMeta() {
+	meta := func() string {
+		a.tracks()
+		var parts []string
+		if u := a.backend.Tailnet().User; u != "" {
+			parts = append(parts, u)
+		}
+		if fp := a.pairState().Fingerprint; fp != "" {
+			parts = append(parts, "fp "+shortFingerprint(fp))
+		}
+		return strings.Join(parts, " · ")
 	}
-	if p.Fingerprint != "" {
-		parts = append(parts, "fp "+shortFingerprint(p.Fingerprint))
-	}
-	if len(parts) > 0 {
-		cardMeta(c, strings.Join(parts, " · "), theme.RoleText3)
-	}
-}
-
-func (a *App) trustStatus(c *mui.Context, v pairView) {
-	switch {
-	case v.busy || v.p.Status == PairVerifying:
-		caption(c, "Checking with "+v.p.HostName+"…").TextColor(theme.RoleText2)
-	case v.p.Status == PairFailed && v.p.Error != "":
-		caption(c, v.p.Error).TextColor(theme.RoleFault)
-	}
+	mui.Show(func() bool { return meta() != "" }, func() {
+		cardMeta(meta, theme.RoleText3)
+	})
 }
 
 // trustActions are Trust & connect, the page's one ember while no PIN
-// panel is open, and Not now.
-func (a *App) trustActions(c *mui.Context, v pairView, size func(mui.Element) mui.Element) {
-	name := v.p.HostName
-	if size(cardButton(c, ctaAccent, "Trust & connect", "Trust "+name, false)).Clicked() && !v.busy {
-		a.pairing(a.backend.TrustTailscalePeer)
-	}
-	if cardButton(c, ctaOutline, "Not now", "Not now", false).Width(72).Clicked() {
-		a.cancelPairing()
-	}
+// panel is open, and Not now; size sizes Trust & connect.
+func (a *App) trustActions(size style.Attr) {
+	name := func() string { return "Trust " + a.pairState().HostName }
+	cardButton(ctaAccent, "Trust & connect", name, nil).Style(size).OnClick(func() {
+		if !a.pairingView().busy {
+			a.pairing(a.backend.TrustTailscalePeer)
+		}
+	})
+	cardButton(ctaOutline, "Not now", "Not now", nil).Style(style.Width(72)).OnClick(a.cancelPairing)
 }

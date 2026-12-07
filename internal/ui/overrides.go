@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 	"github.com/planckdotgg/planck/pkg/defaults"
@@ -76,55 +77,90 @@ type overrideScope struct {
 
 func (s overrideScope) all() bool { return s.hostID == "" }
 
-// overrideEdit is a frame's edit of one scope's overrides. base is what
-// the scope's auto knobs follow: nil for every host.
+// overrideEdit edits one scope's overrides: o reads them, following the
+// backend, and update writes them, from a handler. base is what the
+// scope's auto knobs follow: nil for every host.
 type overrideEdit struct {
-	scope  overrideScope
-	before defaults.UserOverrides
-	o      defaults.UserOverrides
-	base   *defaults.UserOverrides
+	a     *App
+	scope func() overrideScope
 	// policy is what the scope's host forces, while it streams: a knob it
-	// sets shows as Set by host.
-	policy *defaults.UserOverrides
+	// sets shows as Set by host. nil, or a nil result, forces nothing.
+	policy func() *defaults.UserOverrides
 }
 
-func (a *App) editOverrides(scope overrideScope) *overrideEdit {
-	e := &overrideEdit{scope: scope, before: a.backend.Overrides(scope.hostID).Normalize()}
-	e.o = e.before
-	if !scope.all() {
-		g := a.backend.Overrides("").Normalize()
-		e.base = &g
+func (a *App) editOverrides(scope func() overrideScope) *overrideEdit {
+	return &overrideEdit{a: a, scope: scope}
+}
+
+// o is the scope's overrides now. Bindings read it.
+func (e *overrideEdit) o() defaults.UserOverrides {
+	e.a.tracks()
+	return e.a.backend.Overrides(e.scope().hostID).Normalize()
+}
+
+// base is what the scope's auto knobs follow: nil for every host.
+func (e *overrideEdit) base() *defaults.UserOverrides {
+	if e.scope().all() {
+		return nil
 	}
-	return e
+	e.a.tracks()
+	g := e.a.backend.Overrides("").Normalize()
+	return &g
 }
 
-// save stores the edit if a control changed it, keeping the error for
-// the top of Settings.
-func (a *App) saveOverrides(e *overrideEdit) {
-	if e.o == e.before {
+func (e *overrideEdit) hostPolicy() *defaults.UserOverrides {
+	if e.policy == nil {
+		return nil
+	}
+	return e.policy()
+}
+
+// update changes the scope's overrides with fn and stores them if fn
+// changed them, keeping the error for the top of Settings. Handlers only.
+func (e *overrideEdit) update(fn func(o *defaults.UserOverrides)) {
+	hostID := mui.Untrack(e.scope).hostID
+	before := e.a.backend.Overrides(hostID).Normalize()
+	o := before
+	fn(&o)
+	if o == before {
 		return
 	}
 	msg := ""
-	if err := a.backend.SaveOverrides(e.scope.hostID, e.o); err != nil {
+	if err := e.a.backend.SaveOverrides(hostID, o); err != nil {
 		msg = err.Error()
 	}
-	a.mu.Lock()
-	a.settingsErr = msg
-	a.mu.Unlock()
+	e.a.mu.Lock()
+	e.a.settingsErr = msg
+	e.a.mu.Unlock()
+	e.a.bump()
 }
 
-// resetToAuto makes every knob of the edit's scope auto.
-func (e *overrideEdit) resetToAuto() { e.o = defaults.UserOverrides{}.Normalize() }
+// resetToAuto makes every knob of the edit's scope auto. Handlers only.
+func (e *overrideEdit) resetToAuto() {
+	e.update(func(o *defaults.UserOverrides) { *o = defaults.UserOverrides{}.Normalize() })
+}
 
-func (e *overrideEdit) isAuto() bool { return e.o == defaults.UserOverrides{}.Normalize() }
+func (e *overrideEdit) isAuto() bool { return e.o() == defaults.UserOverrides{}.Normalize() }
+
+// value is knob k's value in the scope now.
+func (e *overrideEdit) value(k knob) string {
+	o := e.o()
+	return *k.field(&o)
+}
+
+// set sets knob k in the scope. Handlers only.
+func (e *overrideEdit) set(k knob, v string) {
+	e.update(func(o *defaults.UserOverrides) { *k.field(o) = v })
+}
 
 // inherited is the description of a knob left on auto in one host's scope
 // while every host's sets it.
 func (e *overrideEdit) inherited(k knob) string {
-	if e.base == nil || *k.field(&e.o) != defaults.Auto {
+	base := e.base()
+	if base == nil || e.value(k) != defaults.Auto {
 		return ""
 	}
-	v := *k.field(e.base)
+	v := *k.field(base)
 	if v == defaults.Auto {
 		return ""
 	}
@@ -133,25 +169,25 @@ func (e *overrideEdit) inherited(k knob) string {
 
 // inheritedBitrate is inherited for the bitrate, which is not a knob.
 func (e *overrideEdit) inheritedBitrate() string {
-	if e.base == nil || e.o.BitrateMbps != 0 || e.base.BitrateMbps <= 0 {
+	base := e.base()
+	if base == nil || e.o().BitrateMbps != 0 || base.BitrateMbps <= 0 {
 		return ""
 	}
-	return fmt.Sprintf("Auto follows all hosts: %d Mbps", e.base.BitrateMbps)
+	return fmt.Sprintf("Auto follows all hosts: %d Mbps", base.BitrateMbps)
 }
 
-// knobControl is the knob's segmented control, keyed by knob and scope so
-// its state stays its own as rows come and go.
-func (e *overrideEdit) knobControl(c *mui.Context, k knob) {
-	c.Key("knob:" + e.scope.hostID + ":" + k.id)
-	pickFrom(c, k.title, k.values, k.labels, k.field(&e.o))
+// knobControl is the knob's segmented control.
+func (e *overrideEdit) knobControl(k knob) mui.Element {
+	return pickFrom(k.title, k.values, k.labels, func() string { return e.value(k) }, func(v string) { e.set(k, v) })
 }
 
 // forced is the value the host's policy sets k to, if it sets one.
 func (e *overrideEdit) forced(k knob) (string, bool) {
-	if e.policy == nil {
+	p := e.hostPolicy()
+	if p == nil {
 		return "", false
 	}
-	v := *k.field(e.policy)
+	v := *k.field(p)
 	if v == "" || v == defaults.Auto {
 		return "", false
 	}
@@ -164,15 +200,16 @@ func (e *overrideEdit) forced(k knob) (string, bool) {
 // overridden counts the values a host's scope sets for itself, of all it
 // could.
 func (e *overrideEdit) overridden() (n, of int) {
+	o := e.o()
 	for _, k := range allKnobs {
-		if *k.field(&e.o) != defaults.Auto {
+		if *k.field(&o) != defaults.Auto {
 			n++
 		}
 	}
-	if e.o.BitrateMbps != 0 {
+	if o.BitrateMbps != 0 {
 		n++
 	}
-	if e.o.VirtualDisplayGPU != "" {
+	if o.VirtualDisplayGPU != "" {
 		n++
 	}
 	return n, len(allKnobs) + 2
@@ -181,14 +218,15 @@ func (e *overrideEdit) overridden() (n, of int) {
 // overrides: the scope sets one of ks, or the bitrate with bitrate, for
 // itself.
 func (e *overrideEdit) overrides(bitrate bool, ks ...knob) bool {
-	if e.scope.all() {
+	if e.scope().all() {
 		return false
 	}
-	if bitrate && e.o.BitrateMbps != 0 {
+	o := e.o()
+	if bitrate && o.BitrateMbps != 0 {
 		return true
 	}
 	for _, k := range ks {
-		if *k.field(&e.o) != defaults.Auto {
+		if *k.field(&o) != defaults.Auto {
 			return true
 		}
 	}
@@ -198,37 +236,34 @@ func (e *overrideEdit) overrides(bitrate bool, ks ...knob) bool {
 // drafts are text fields that edit a draft and commit it on Enter or when
 // the focus leaves, so a value is checked once, not at every key.
 type drafts struct {
-	text    map[string]*string
-	focused map[string]bool
-	err     string
+	err string
 }
 
-// field draws the draft field key, width wide or as wide as its parent
-// for 0, showing value while it is not focused. It returns the draft when
-// the user commits it.
-func (d *drafts) field(c *mui.Context, key, name, value, placeholder string, width float32) (string, bool) {
-	if d.text == nil {
-		d.text, d.focused = map[string]*string{}, map[string]bool{}
-	}
-	v := d.text[key]
-	if v == nil {
-		v = new(string)
-		d.text[key] = v
-	}
-	if !d.focused[key] {
-		*v = value
-	}
-	in := mui.TextInput(c.Key("draft:"+key), v).Height(theme.SizeControl).Placeholder(placeholder).Label(name).
-		Font(theme.FontMono).FontSize(12).Radius(theme.RadiusSm).Background(theme.RoleRaised).Border(1, theme.RoleControlEdge)
+// field makes a draft field width wide, or as wide as its parent for 0,
+// showing value while it is not focused, and hands commit the draft as the
+// user commits it.
+func (d *drafts) field(name string, value func() string, placeholder string, width float32, commit func(string)) *mui.TextInputElement {
+	text := mui.NewSignal(mui.Untrack(value))
+	var in *mui.TextInputElement
+	in = mui.TextInput(text).Placeholder(placeholder).OnSubmit(func() { commit(text.Peek()) })
+	in.Label(name).OnFocus(func(on bool) {
+		if !on {
+			commit(text.Peek())
+			text.Set(mui.Untrack(value))
+		}
+	}).Style(style.Height(theme.SizeControl), style.Font(theme.FontMono), style.FontSize(12), style.Radius(theme.RadiusSm),
+		style.Background(theme.RoleRaised), style.BorderWidth(1), style.BorderColor(theme.RoleControlEdge))
 	if width > 0 {
-		in.Width(width)
+		in.Style(style.Width(width))
 	} else {
-		in.FillWidth()
+		in.Style(style.Width(style.Fill))
 	}
-	focused := in.Focused()
-	commit := in.Submitted() || d.focused[key] && !focused
-	d.focused[key] = focused
-	return *v, commit
+	mui.Watch(value, func(v, _ string) {
+		if !in.Focused() {
+			text.Set(v)
+		}
+	})
+	return in
 }
 
 // size parses a custom size draft: an even number in [lo, hi], or old with

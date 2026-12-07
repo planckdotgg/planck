@@ -3,9 +3,11 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 	"github.com/planckdotgg/planck/pkg/defaults"
@@ -40,14 +42,16 @@ var calPhases = []struct {
 }
 
 // openCalibration opens the Auto-tune window on a host and starts the run.
+// Handlers only.
 func (a *App) openCalibration(hostID, hostName string) {
 	a.cal = calibrateUI{open: true, hostID: hostID, hostName: hostName}
 	a.startCalibration()
 }
 
 // startCalibration (re)starts the run; a run already measuring this host is
-// joined, not refused.
+// joined, not refused. Handlers only.
 func (a *App) startCalibration() {
+	defer a.bump()
 	a.cal.startErr, a.cal.actErr, a.cal.note, a.cal.applied = "", "", "", false
 	err := a.backend.StartCalibration(a.cal.hostID)
 	if st := a.backend.Calibration(); errors.Is(err, ErrCalibrating) && st.Running && st.HostID == a.cal.hostID {
@@ -59,14 +63,17 @@ func (a *App) startCalibration() {
 }
 
 // closeCalibration closes the window; a run measuring ends only with Cancel.
+// Handlers only.
 func (a *App) closeCalibration() {
 	if a.backend.Calibration().Running && a.cal.startErr == "" {
 		return
 	}
 	a.cal = calibrateUI{}
+	a.bump()
 }
 
 func (a *App) applyCalibration() {
+	defer a.bump()
 	if err := a.backend.ApplyCalibration(a.cal.hostID); err != nil {
 		a.cal.actErr = err.Error()
 		return
@@ -75,9 +82,13 @@ func (a *App) applyCalibration() {
 	a.cal.note = a.cal.hostName + " streams with these settings on this route wherever the stream format is Auto."
 }
 
+// calUI is the Auto-tune window's state, for a binding.
+func (a *App) calUI() calibrateUI { a.tracks(); return a.cal }
+
 // calSummary is the kept calibration a host's card shows: the one on its
 // current route, else the first.
 func (a *App) calSummary(h HostInfo) (CalibrationSummary, bool) {
+	a.tracks()
 	all := a.backend.CalibrationStatus(h.ID)
 	for _, s := range all {
 		if s.PathKind == h.PathKind {
@@ -90,121 +101,145 @@ func (a *App) calSummary(h HostInfo) (CalibrationSummary, bool) {
 	return CalibrationSummary{}, false
 }
 
+// calLine is what a host card's Auto-tune line shows.
+type calLine struct {
+	hidden, tuned, streaming, offline bool
+	text                              string
+	col                               style.Color
+}
+
 // calStatusLine is the host card's line: what is kept for the route, and
 // the way to tune it.
-func (a *App) calStatusLine(c *mui.Context, h HostInfo, st cardState) {
-	sum, tuned := a.calSummary(h)
-	streaming := h.Connected || a.streaming
-	if !tuned && (st == cardOffline || st == cardUnpaired) {
-		return
-	}
-	name := "Auto-tune " + h.Name
-	disabled := streaming
-	if disabled {
-		name += ", end the stream first"
-	}
-	b := mui.ButtonBase(c).Label(name).Disabled(disabled).FillWidth().Height(16).Gap(6).AlignItems(mui.Center).Radius(theme.RadiusXs).
-		Cursor(mui.CursorPointer)
-	b.Children(func() {
-		col := theme.RoleText3
-		text := "Not tuned"
+func (a *App) calStatusLine(h func() HostInfo, st func() cardState) {
+	line := func() calLine {
+		host, s := h(), st()
+		sum, tuned := a.calSummary(host)
+		streaming := host.Connected || locked(a, func() bool { return a.streaming })
+		l := calLine{tuned: tuned, streaming: streaming, offline: s == cardOffline, col: theme.RoleText3, text: "Not tuned"}
+		l.hidden = !tuned && (s == cardOffline || s == cardUnpaired)
 		switch {
 		case tuned:
-			col = theme.RoleDirect
+			l.col = theme.RoleDirect
 			if len(sum.Warnings) > 0 {
-				col = theme.RoleRelay
+				l.col = theme.RoleRelay
 			}
-			text = "Tuned · " + routeShort(sum.PathKind)
+			l.text = "Tuned · " + routeShort(sum.PathKind)
 			if sum.GlassMs > 0 {
-				text = "Tuned · " + formatMs(sum.GlassMs) + " ms · " + routeShort(sum.PathKind)
+				l.text = "Tuned · " + formatMs(sum.GlassMs) + " ms · " + routeShort(sum.PathKind)
 			}
 		case streaming:
-			text = "End the stream to auto-tune"
+			l.text = "End the stream to auto-tune"
 		}
-		mui.Box(c).Size(6, 6).Shrink(0).Draw(func(p *mui.Painter, r mui.Rect) {
-			if tuned {
-				p.Fill(r, col, 3)
-			} else {
-				p.Stroke(r, col, 3, 1.5)
+		return l
+	}
+	mui.Show(func() bool { return !line().hidden }, func() {
+		disabled := func() bool { return line().streaming }
+		b := mui.ButtonBase().Label(func() string {
+			name := "Auto-tune " + h().Name
+			if disabled() {
+				name += ", end the stream first"
+			}
+			return name
+		}).Disabled(disabled).Group().Style(style.Width(style.Fill), style.Height(16), style.Gap(6), style.Direction(style.Horizontal),
+			style.Align(style.Center), style.Radius(theme.RadiusXs), style.Cursor(style.CursorPointer))
+		b.Children(func() {
+			dot := mui.Box().Style(style.Width(6), style.Height(6), style.NoShrink(true))
+			dot.Draw(func(p *mui.Painter, r mui.Rect) {
+				l := mui.Untrack(line)
+				if l.tuned {
+					p.Fill(r, l.col, 3)
+				} else {
+					p.Border(r, l.col, 1.5, 3)
+				}
+			})
+			repaintOn(dot, func() { line() })
+			mono(func() string { return line().text }).Style(style.FontSize(theme.TextCaption), style.Shrink(1),
+				style.Dynamic(func() style.Attr { return style.TextColor(line().col) }))
+			mui.Spacer()
+			mui.Show(func() bool { l := line(); return !l.streaming && !l.offline }, func() {
+				caption(func() string {
+					if line().tuned {
+						return "Re-tune"
+					}
+					return "Auto-tune"
+				}).Style(style.TextColor(theme.RoleAccent), style.GroupHover(style.TextColor(theme.RoleAccentHover)), style.FontWeight(600),
+					style.Underline(true), style.SingleLine(true), style.NoShrink(true))
+			})
+		})
+		b.OnClick(func() {
+			if l := mui.Untrack(line); !l.streaming && !l.offline {
+				host := mui.Untrack(h)
+				a.openCalibration(host.ID, host.Name)
 			}
 		})
-		mono(c, text).FontSize(theme.TextCaption).TextColor(col).Shrink(1)
-		mui.Spacer(c)
-		if !streaming && st != cardOffline {
-			action, ac := "Auto-tune", theme.RoleAccent
-			if tuned {
-				action = "Re-tune"
-			}
-			if b.Hovered() {
-				ac = theme.RoleAccentHover
-			}
-			caption(c, action).TextColor(ac).FontWeight(600).Underline().SingleLine().Shrink(0)
-		}
 	})
-	if b.Clicked() && !disabled && st != cardOffline {
-		a.openCalibration(h.ID, h.Name)
-	}
 }
 
 // autoTunePanel is Settings → Video & Display's Auto-tune panel for the
 // host whose stream format is on screen.
-func (a *App) autoTunePanel(c *mui.Context, e *overrideEdit) {
-	setPanel(c, "Auto-tune", nil, func() {
-		if e.scope.all() {
-			infoWell(c, "Choose a host under “Stream format for” to auto-tune it. Calibration is kept per host and route.")
+func (a *App) autoTunePanel(e *overrideEdit) {
+	setPanel("Auto-tune", nil, func() {
+		sc := mui.Untrack(e.scope)
+		if sc.all() {
+			infoWell("Choose a host under “Stream format for” to auto-tune it. Calibration is kept per host and route.")
 			return
 		}
-		var host HostInfo
-		for _, h := range a.backend.Hosts() {
-			if h.ID == e.scope.hostID {
-				host = h
+		host := func() HostInfo {
+			for _, h := range a.hosts() {
+				if h.ID == sc.hostID {
+					return h
+				}
 			}
+			return HostInfo{}
 		}
-		kept := a.backend.CalibrationStatus(e.scope.hostID)
-		if len(kept) == 0 {
-			caption(c, e.scope.name+" is not tuned. Auto-tune measures the route and picks the codec, slices, vsync and bitrate for it.").
-				TextColor(theme.RoleText2).FillWidth()
-		}
-		for _, s := range kept {
-			calKeptRow(c, s)
-		}
-		streaming := host.Connected || a.streaming
-		blocked := ""
-		switch {
-		case streaming:
-			blocked = "End the stream to auto-tune."
-		case !host.Online:
-			blocked = e.scope.name + " is offline."
-		}
-		mui.Row(c).FillWidth().Gap(theme.Space2).AlignItems(mui.Center).Margin(theme.Space1, 0, 0).Children(func() {
-			if button(c, buttonSecondary, "Auto-tune", false).Disabled(blocked != "").Clicked() {
-				a.openCalibration(e.scope.hostID, e.scope.name)
+		kept := func() []CalibrationSummary { a.tracks(); return a.backend.CalibrationStatus(sc.hostID) }
+		mui.DynamicOn(func() string { return fmt.Sprint(kept()) }, func(string) {
+			list := a.backend.CalibrationStatus(sc.hostID)
+			if len(list) == 0 {
+				caption(sc.name+" is not tuned. Auto-tune measures the route and picks the codec, slices, vsync and bitrate for it.").
+					Style(style.TextColor(theme.RoleText2), style.Width(style.Fill))
 			}
-			if len(kept) > 0 {
-				if button(c, buttonDestructive, "Reset calibration", false).Clicked() {
+			for _, s := range list {
+				calKeptRow(s)
+			}
+		})
+		blocked := func() string {
+			h := host()
+			switch {
+			case h.Connected || locked(a, func() bool { return a.streaming }):
+				return "End the stream to auto-tune."
+			case !h.Online:
+				return sc.name + " is offline."
+			}
+			return ""
+		}
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Align(style.Center), style.Margin(theme.Space1, 0, 0)).Children(func() {
+			button(buttonSecondary, "Auto-tune", false).Disabled(func() bool { return blocked() != "" }).
+				OnClick(func() { a.openCalibration(sc.hostID, sc.name) })
+			mui.Show(func() bool { return len(kept()) > 0 }, func() {
+				button(buttonDestructive, "Reset calibration", false).OnClick(func() {
 					msg := ""
-					if err := a.backend.ResetCalibration(e.scope.hostID); err != nil {
+					if err := a.backend.ResetCalibration(sc.hostID); err != nil {
 						msg = err.Error()
 					}
 					a.mu.Lock()
 					a.settingsErr = msg
 					a.mu.Unlock()
-				}
-			}
-			if blocked != "" {
-				caption(c, blocked).Shrink(1)
-			}
+					a.bump()
+				})
+			})
+			mui.Show(func() bool { return blocked() != "" }, func() { caption(blocked).Style(style.Shrink(1)) })
 		})
 	})
 }
 
 // calKeptRow is one kept calibration: its route and what it measured.
-func calKeptRow(c *mui.Context, s CalibrationSummary) {
-	mui.Column(c).FillWidth().Gap(theme.Space2).Padding(theme.Space2, theme.Space3).Radius(theme.RadiusSm).
-		Background(theme.RoleWell).Children(func() {
-		mui.Row(c).FillWidth().Gap(theme.Space2).AlignItems(mui.Center).Children(func() {
-			routeChip(c, s.PathKind)
-			mono(c, "tuned "+s.At.Local().Format("Jan 2, 15:04")).FontSize(theme.TextCaption).TextColor(theme.RoleText2)
+func calKeptRow(s CalibrationSummary) {
+	mui.Column().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Padding(theme.Space2, theme.Space3), style.Radius(theme.RadiusSm),
+		style.Background(theme.RoleWell)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Align(style.Center)).Children(func() {
+			routeChip(s.PathKind)
+			mono("tuned "+s.At.Local().Format("Jan 2, 15:04")).Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText2))
 		})
 		var parts []string
 		if s.GlassMs > 0 {
@@ -219,36 +254,38 @@ func calKeptRow(c *mui.Context, s CalibrationSummary) {
 		if s.QueueBytes > 0 {
 			parts = append(parts, fmt.Sprintf("queue %d KB, drains %d Mbps", s.QueueBytes/1024, s.DrainMbps))
 		}
-		mui.Row(c).FillWidth().Gap(theme.Space3).Wrap().Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space3), style.Wrap(true)).Children(func() {
 			for _, p := range parts {
-				mono(c, p).FontSize(theme.TextCaption).TextColor(theme.RoleText2)
+				mono(p).Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleText2))
 			}
 		})
 		if chips := recommendedChips(s.Overrides); len(chips) > 0 {
-			caption(c, "Picks "+strings.Join(chips, ", ")).TextColor(theme.RoleText3).FillWidth()
+			caption("Picks "+strings.Join(chips, ", ")).Style(style.TextColor(theme.RoleText3), style.Width(style.Fill))
 		}
 		for _, w := range s.Warnings {
-			calCallout(c, w)
+			calCallout(w)
 		}
 	})
 }
 
 // routeChip is the route's name in the signal colour of its kind.
-func routeChip(c *mui.Context, k discovery.PathKind) {
+func routeChip(k discovery.PathKind) {
 	col := signalColor(k)
-	mui.Row(c).Height(20).PaddingX(theme.Space2).Gap(6).AlignItems(mui.Center).Radius(theme.RadiusPill).
-		Background(theme.RoleRaised).Border(1, theme.RoleBorder).Shrink(0).Children(func() {
-		routeMeter(c, pathBars(k), col)
-		mui.Text(c, pathLabel(k)).Font(theme.FontUI).FontSize(theme.TextCaption).FontWeight(500).TextColor(col).SingleLine()
+	mui.Row().Style(style.Height(20), style.PaddingX(theme.Space2), style.Gap(6), style.Align(style.Center), style.Radius(theme.RadiusPill),
+		style.Background(theme.RoleRaised), style.BorderWidth(1), style.BorderColor(theme.RoleBorder), style.NoShrink(true)).Children(func() {
+		routeMeter(fixed(pathBars(k)), fixed(col))
+		mui.Text(pathLabel(k)).Style(style.Font(theme.FontUI), style.FontSize(theme.TextCaption), style.FontWeight(500), style.TextColor(col),
+			style.SingleLine(true))
 	})
 }
 
 // calCallout is an advisory: something that costs latency, and its fix.
-func calCallout(c *mui.Context, text string) {
-	mui.Row(c).FillWidth().Gap(10).Padding(10, theme.Space3).AlignItems(mui.Start).Radius(theme.RadiusSm).
-		Background(theme.RoleRelay.Alpha(0.08)).Border(1, theme.RoleRelay.Alpha(0.55)).Label("Warning: " + text).Children(func() {
-		mui.Icon(c, theme.IconWarning).Size(14, 14).TextColor(theme.RoleRelay).Margin(1, 0, 0).Shrink(0)
-		mui.Text(c, text).Font(theme.FontUI).FontSize(theme.TextBody - 1).TextColor(theme.RoleText).Grow(1).Shrink(1)
+func calCallout(text string) {
+	mui.Row().Label("Warning: "+text).Style(style.Width(style.Fill), style.Gap(10), style.Padding(10, theme.Space3), style.Align(style.Start),
+		style.Radius(theme.RadiusSm), style.Background(theme.RoleRelay.Alpha(0.08)), style.BorderWidth(1),
+		style.BorderColor(theme.RoleRelay.Alpha(0.55))).Children(func() {
+		mui.Icon(theme.IconWarning).Style(style.Width(14), style.Height(14), style.TextColor(theme.RoleRelay), style.Margin(1, 0, 0), style.NoShrink(true))
+		mui.Text(text).Style(style.Font(theme.FontUI), style.FontSize(theme.TextBody-1), style.TextColor(theme.RoleText), style.Grow(1), style.Shrink(1))
 	})
 }
 
@@ -279,193 +316,256 @@ func recommendedChips(o defaults.UserOverrides) []string {
 }
 
 // calibrationModal draws the Auto-tune window over the launcher.
-func (a *App) calibrationModal(c *mui.Context) {
-	if !a.cal.open {
-		return
-	}
-	st := a.backend.Calibration()
-	if st.HostID != a.cal.hostID {
-		st = CalibrationState{HostID: a.cal.hostID, HostName: a.cal.hostName, Running: a.cal.startErr == "", Phase: CalibratingNetwork, Step: "Starting"}
-	}
-	kept := a.backend.CalibrationStatus(a.cal.hostID)
-	w, h := c.Size()
-	width := min(calModalWidth, w-2*theme.Space6)
-	running := st.Running && a.cal.startErr == ""
+func (a *App) calibrationModal() {
+	mui.Show(func() bool { return a.calUI().open }, a.calWindow)
+}
 
-	scrim := mui.Column(c.Key("calibration-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-		Background(theme.RoleGround.Alpha(0.78)).AlignItems(mui.Center).Justify(mui.Center)
+// calState is the run the window shows: the backend's for its host, or the
+// run starting.
+func (a *App) calState() CalibrationState {
+	ui := a.calUI()
+	st := a.backend.Calibration()
+	if st.HostID != ui.hostID {
+		st = CalibrationState{HostID: ui.hostID, HostName: ui.hostName, Running: ui.startErr == "", Phase: CalibratingNetwork, Step: "Starting"}
+	}
+	return st
+}
+
+// calView is the window's state as one binding reads it.
+type calView struct {
+	st      *mui.Memo[CalibrationState]
+	running func() bool
+	failed  func() bool
+}
+
+func (a *App) calWindow() {
+	c := mui.Current()
+	st := mui.NewMemoFunc(a.calState, func(x, y CalibrationState) bool { return reflect.DeepEqual(x, y) })
+	v := calView{
+		st:      st,
+		running: func() bool { return st.Get().Running && a.calUI().startErr == "" },
+		failed:  func() bool { s := st.Get(); return a.calUI().startErr != "" || s.Err != "" || s.Cancelled },
+	}
+	scrim := mui.Column().Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0),
+		style.Background(theme.RoleGround.Alpha(0.78)), style.Align(style.Center), style.Justify(style.Center))
 	scrim.Children(func() {
-		panel := mui.Column(c).Width(width).MaxHeight(h-2*theme.Space6).Radius(theme.RadiusMd).Clip().
-			Background(theme.RoleSurface).Border(1, theme.RoleBorderStrong).Shadow(0, 16, 40, 0, theme.FloatShadow).
-			Label("Auto-tune "+a.cal.hostName).OnShortcut(0, mui.KeyEscape, a.closeCalibration)
+		panel := mui.Column().Label(func() string { return "Auto-tune " + a.calUI().hostName }).
+			OnShortcut(0, mui.KeyEscape, a.closeCalibration).
+			Style(style.Radius(theme.RadiusMd), style.Overflow(style.Clip), style.Background(theme.RoleSurface), style.BorderWidth(1),
+				style.BorderColor(theme.RoleBorderStrong), style.Shadow(style.BoxShadow{Y: 16, Blur: 40, Color: theme.FloatShadow}),
+				style.Dynamic(func() style.Attr {
+					sz := c.Size().Get()
+					return style.Of(style.Width(min(calModalWidth, sz.Width-2*theme.Space6)), style.MaxHeight(sz.Height-2*theme.Space6))
+				}))
 		panel.Children(func() {
-			a.calHeader(c, st, running)
-			divider(c)
-			mui.Scroll(c).FillWidth().Shrink(1).Children(func() {
-				mui.Column(c).FillWidth().Padding(calPad).Gap(theme.Space4).Children(func() {
-					a.calBody(c, st, running)
+			a.calHeader(v)
+			divider()
+			mui.ScrollView().Style(style.Width(style.Fill), style.Shrink(1)).Children(func() {
+				mui.Column().Style(style.Width(style.Fill), style.Padding(calPad), style.Gap(theme.Space4)).Children(func() {
+					a.calBody(v)
 				})
 			})
-			divider(c)
-			a.calFooter(c, st, running, len(kept) > 0)
+			divider()
+			a.calFooter(v)
 		})
 	})
 }
 
-func (a *App) calHeader(c *mui.Context, st CalibrationState, running bool) {
-	mui.Column(c).FillWidth().Padding(theme.Space4, calPad).Gap(theme.Space3).Children(func() {
-		mui.Row(c).FillWidth().Gap(theme.Space3).AlignItems(mui.Center).Children(func() {
-			heading(c, "Auto-tune", theme.TextHeading).FixedLineHeight(theme.LeadingHeading).SingleLine()
-			mono(c, a.cal.hostName).FontSize(theme.TextBody).TextColor(theme.RoleText2).Shrink(1)
-			mui.Spacer(c)
-			status, col := "Measuring", theme.RoleAccent
-			switch {
-			case a.cal.startErr != "" || st.Err != "":
-				status, col = "Failed", theme.RoleFault
-			case st.Cancelled:
-				status, col = "Cancelled", theme.RoleText3
-			case st.Result != nil:
-				status, col = "Finished", theme.RoleDirect
-			case !running:
-				status, col = "Ready", theme.RoleText3
-			}
-			mono(c, status).FontSize(theme.TextCaption).TextColor(col)
-		})
-		if a.cal.startErr == "" && (running || st.Result != nil || st.Err != "" || st.Cancelled) {
-			calStepper(c, st)
+func (a *App) calHeader(v calView) {
+	type status struct {
+		text string
+		col  style.Color
+	}
+	stat := func() status {
+		s := v.st.Get()
+		switch {
+		case a.calUI().startErr != "" || s.Err != "":
+			return status{"Failed", theme.RoleFault}
+		case s.Cancelled:
+			return status{"Cancelled", theme.RoleText3}
+		case s.Result != nil:
+			return status{"Finished", theme.RoleDirect}
+		case !v.running():
+			return status{"Ready", theme.RoleText3}
 		}
+		return status{"Measuring", theme.RoleAccent}
+	}
+	mui.Column().Style(style.Width(style.Fill), style.Padding(theme.Space4, calPad), style.Gap(theme.Space3)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space3), style.Align(style.Center)).Children(func() {
+			heading("Auto-tune", theme.TextHeading).Style(style.FixedLineHeight(theme.LeadingHeading), style.SingleLine(true))
+			mono(func() string { return a.calUI().hostName }).Style(style.FontSize(theme.TextBody), style.TextColor(theme.RoleText2), style.Shrink(1))
+			mui.Spacer()
+			mono(func() string { return stat().text }).Style(style.FontSize(theme.TextCaption),
+				style.Dynamic(func() style.Attr { return style.TextColor(stat().col) }))
+		})
+		mui.Show(func() bool {
+			s := v.st.Get()
+			return a.calUI().startErr == "" && (v.running() || s.Result != nil || s.Err != "" || s.Cancelled)
+		}, func() { calStepper(v.st.Get) })
 	})
+}
+
+// stepKey is the stepper's shape: the phase on, and how the run stands.
+type stepKey struct {
+	cur                       int
+	finished, stopped, failed bool
 }
 
 // calStepper is the run's phases as four slices, then the step and the
 // run's share done.
-func calStepper(c *mui.Context, st CalibrationState) {
-	cur := 0
-	for i, p := range calPhases {
-		if p.phase == st.Phase {
-			cur = i
-		}
-	}
-	finished := st.Result != nil
-	mui.Row(c).FillWidth().Gap(theme.Space2).Children(func() {
+func calStepper(state func() CalibrationState) {
+	mui.DynamicOn(func() stepKey {
+		s := state()
+		k := stepKey{finished: s.Result != nil, stopped: s.Cancelled || s.Err != "", failed: s.Err != ""}
 		for i, p := range calPhases {
-			col, tcol, weight := theme.RoleBorderStrong, theme.RoleText3, 500
-			switch {
-			case finished:
-				col, tcol = theme.RoleDirect, theme.RoleText2
-			case i < cur:
-				col, tcol = theme.RoleText2, theme.RoleText2
-			case i == cur && !st.Cancelled && st.Err == "":
-				col, tcol, weight = theme.RoleAccent, theme.RoleText, 600
-			case i == cur:
-				col = theme.RoleFault
+			if p.phase == s.Phase {
+				k.cur = i
 			}
-			state := "pending"
-			switch {
-			case finished || i < cur:
-				state = "done"
-			case i == cur:
-				state = "active"
-			}
-			mui.Column(c).Grow(1).Basis(0).Gap(6).Label("Phase " + p.name + ", " + state).Children(func() {
-				mui.Box(c).FillWidth().Height(4).Radius(1).Background(col)
-				mui.Row(c).Gap(6).AlignItems(mui.Baseline).Children(func() {
-					mono(c, strconv.Itoa(i+1)).FontSize(theme.TextMini).TextColor(tcol)
-					mui.Text(c, p.name).Font(theme.FontUI).FontSize(theme.TextCaption + 1).FontWeight(weight).TextColor(tcol).SingleLine()
+		}
+		return k
+	}, func(k stepKey) {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2)).Children(func() {
+			for i, p := range calPhases {
+				col, tcol, weight := theme.RoleBorderStrong, theme.RoleText3, 500
+				switch {
+				case k.finished:
+					col, tcol = theme.RoleDirect, theme.RoleText2
+				case i < k.cur:
+					col, tcol = theme.RoleText2, theme.RoleText2
+				case i == k.cur && !k.stopped:
+					col, tcol, weight = theme.RoleAccent, theme.RoleText, 600
+				case i == k.cur:
+					col = theme.RoleFault
+				}
+				st := "pending"
+				switch {
+				case k.finished || i < k.cur:
+					st = "done"
+				case i == k.cur:
+					st = "active"
+				}
+				mui.Column().Label("Phase "+p.name+", "+st).Style(style.Grow(1), style.Basis(0), style.Gap(6)).Children(func() {
+					mui.Box().Style(style.Width(style.Fill), style.Height(4), style.Radius(1), style.Background(col))
+					mui.Row().Style(style.Gap(6), style.Align(style.Baseline)).Children(func() {
+						mono(strconv.Itoa(i+1)).Style(style.FontSize(theme.TextMini), style.TextColor(tcol))
+						mui.Text(p.name).Style(style.Font(theme.FontUI), style.FontSize(theme.TextCaption+1), style.FontWeight(weight),
+							style.TextColor(tcol), style.SingleLine(true))
+					})
 				})
+			}
+		})
+		if k.finished || k.stopped {
+			return
+		}
+		pct := func() int { return min(max(state().Percent, 0), 100) }
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space3), style.Align(style.Center)).Children(func() {
+			bar := mui.Box().Label(func() string { return "Progress " + strconv.Itoa(pct()) + " percent" }).Style(style.Grow(1), style.Height(6))
+			bar.Draw(func(p *mui.Painter, r mui.Rect) {
+				p.Fill(r, theme.RoleWell, 3)
+				if n := mui.Untrack(pct); n > 0 {
+					p.Fill(mui.Rect{X: r.X, Y: r.Y, W: max(r.W*float32(n)/100, 6), H: r.H}, theme.RoleAccent, 3)
+				}
+			})
+			repaintOn(bar, func() { pct() })
+			mono(func() string { return strconv.Itoa(pct()) + "%" }).Style(style.FontSize(theme.TextBody), style.TextColor(theme.RoleText),
+				style.Width(40), style.NoShrink(true))
+		})
+		step := func() string { return state().Step }
+		mui.Show(func() bool { return step() != "" }, func() {
+			secondary(step).Style(style.Width(style.Fill), style.SingleLine(true))
+		})
+	})
+}
+
+func (a *App) calBody(v calView) {
+	// The body is made again only when what it shows changes, not with
+	// each step and percent of a run.
+	shown := mui.NewMemoFunc(func() CalibrationState {
+		s := v.st.Get()
+		s.Percent, s.Step = 0, ""
+		return s
+	}, func(x, y CalibrationState) bool { return reflect.DeepEqual(x, y) })
+	gen := mui.NewSignal[uint64](0)
+	mui.WatchFunc(shown.Get, func(_, _ CalibrationState) { gen.Set(gen.Peek() + 1) }, nil)
+	type bodyKey struct {
+		gen     uint64
+		running bool
+		ui      calibrateUI
+	}
+	mui.DynamicOn(func() bodyKey { return bodyKey{gen.Get(), v.running(), a.calUI()} }, func(k bodyKey) {
+		st := mui.Untrack(shown.Get)
+		if k.ui.startErr != "" {
+			calFailure("Could not start", k.ui.startErr)
+			return
+		}
+		if st.Err != "" {
+			calFailure("Calibration failed", st.Err)
+		}
+		if st.Cancelled {
+			infoWell("Calibration cancelled. Nothing was kept; the settings you had are unchanged.")
+		}
+		if r := st.Result; r != nil {
+			calOutcome(r.BeforeMs, r.AfterMs, r.Display.Status == CalibrationDisplayMeasured, r.Recommended)
+			for _, w := range r.Warnings {
+				calCallout(w)
+			}
+			calLink(&r.Link)
+			calCandidates(r.Candidates)
+			calDisplay(&r.Display)
+		} else {
+			switch {
+			case st.Link != nil:
+				calLink(st.Link)
+			case k.running:
+				caption("Measuring the route to " + k.ui.hostName + "…").Style(style.TextColor(theme.RoleText2))
+			}
+			calCandidates(st.Candidates)
+			if st.Display != nil {
+				calDisplay(st.Display)
+			}
+		}
+		if k.ui.note != "" {
+			mui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Padding(10, theme.Space3), style.Align(style.Start), style.Radius(theme.RadiusSm),
+				style.Background(theme.RoleDirect.Alpha(0.10)), style.BorderWidth(1), style.BorderColor(theme.RoleDirect.Alpha(0.5))).Children(func() {
+				mui.Icon(theme.IconShieldCheck).Style(style.Width(14), style.Height(14), style.TextColor(theme.RoleDirect), style.Margin(1, 0, 0),
+					style.NoShrink(true))
+				label(k.ui.note).Style(style.Grow(1), style.Shrink(1))
 			})
 		}
+		if k.ui.actErr != "" {
+			warningLine(k.ui.actErr)
+		}
 	})
-	if finished || st.Err != "" || st.Cancelled {
-		return
-	}
-	pct := min(max(st.Percent, 0), 100)
-	mui.Row(c).FillWidth().Gap(theme.Space3).AlignItems(mui.Center).Children(func() {
-		mui.Box(c).Grow(1).Height(6).Label("Progress " + strconv.Itoa(pct) + " percent").Draw(func(p *mui.Painter, r mui.Rect) {
-			p.Fill(r, theme.RoleWell, 3)
-			if pct > 0 {
-				p.Fill(mui.Rect{X: r.X, Y: r.Y, W: max(r.W*float32(pct)/100, 6), H: r.H}, theme.RoleAccent, 3)
-			}
-		})
-		mono(c, strconv.Itoa(pct)+"%").FontSize(theme.TextBody).TextColor(theme.RoleText).Width(40).Shrink(0)
-	})
-	if st.Step != "" {
-		secondary(c, st.Step).FillWidth().SingleLine()
-	}
 }
 
-func (a *App) calBody(c *mui.Context, st CalibrationState, running bool) {
-	if a.cal.startErr != "" {
-		calFailure(c, "Could not start", a.cal.startErr)
-		return
-	}
-	if st.Err != "" {
-		calFailure(c, "Calibration failed", st.Err)
-	}
-	if st.Cancelled {
-		infoWell(c, "Calibration cancelled. Nothing was kept; the settings you had are unchanged.")
-	}
-	if r := st.Result; r != nil {
-		calOutcome(c, r.BeforeMs, r.AfterMs, r.Display.Status == CalibrationDisplayMeasured, r.Recommended)
-		for _, w := range r.Warnings {
-			calCallout(c, w)
-		}
-		calLink(c, &r.Link)
-		calCandidates(c, r.Candidates)
-		calDisplay(c, &r.Display)
-	} else {
-		switch {
-		case st.Link != nil:
-			calLink(c, st.Link)
-		case running:
-			caption(c, "Measuring the route to "+a.cal.hostName+"…").TextColor(theme.RoleText2)
-		}
-		calCandidates(c, st.Candidates)
-		if st.Display != nil {
-			calDisplay(c, st.Display)
-		}
-	}
-	if a.cal.note != "" {
-		mui.Row(c).FillWidth().Gap(10).Padding(10, theme.Space3).AlignItems(mui.Start).Radius(theme.RadiusSm).
-			Background(theme.RoleDirect.Alpha(0.10)).Border(1, theme.RoleDirect.Alpha(0.5)).Children(func() {
-			mui.Icon(c, theme.IconShieldCheck).Size(14, 14).TextColor(theme.RoleDirect).Margin(1, 0, 0).Shrink(0)
-			label(c, a.cal.note).Grow(1).Shrink(1)
-		})
-	}
-	if a.cal.actErr != "" {
-		warningLine(c, a.cal.actErr)
-	}
-}
-
-func calFailure(c *mui.Context, title, msg string) {
-	mui.Row(c).FillWidth().Gap(10).Padding(theme.Space3, theme.Space4).AlignItems(mui.Start).Radius(theme.RadiusSm).
-		Background(theme.RoleFault.Alpha(0.08)).Border(1, theme.RoleFault).Label(title + ": " + msg).Children(func() {
-		mui.Icon(c, theme.IconWarning).Size(16, 16).TextColor(theme.RoleFault).Margin(1, 0, 0).Shrink(0)
-		mui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
-			label(c, title).FontWeight(600).TextColor(theme.RoleFault)
-			label(c, msg).TextColor(theme.RoleText)
+func calFailure(title, msg string) {
+	mui.Row().Label(title+": "+msg).Style(style.Width(style.Fill), style.Gap(10), style.Padding(theme.Space3, theme.Space4), style.Align(style.Start),
+		style.Radius(theme.RadiusSm), style.Background(theme.RoleFault.Alpha(0.08)), style.BorderWidth(1), style.BorderColor(theme.RoleFault)).Children(func() {
+		mui.Icon(theme.IconWarning).Style(style.Width(16), style.Height(16), style.TextColor(theme.RoleFault), style.Margin(1, 0, 0), style.NoShrink(true))
+		mui.Column().Style(style.Grow(1), style.Shrink(1), style.Gap(2)).Children(func() {
+			label(title).Style(style.FontWeight(600), style.TextColor(theme.RoleFault))
+			label(msg).Style(style.TextColor(theme.RoleText))
 		})
 	})
 }
 
 // calSection is a titled block of the window.
-func calSection(c *mui.Context, title string, tag string, body func()) {
-	mui.Column(c).FillWidth().Gap(theme.Space2).Children(func() {
-		mui.Row(c).FillWidth().Gap(theme.Space2).AlignItems(mui.Baseline).Children(func() {
-			sectionLabel(c, title)
+func calSection(title string, tag string, body func()) {
+	mui.Column().Style(style.Width(style.Fill), style.Gap(theme.Space2)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Align(style.Baseline)).Children(func() {
+			sectionLabel(title)
 			if tag != "" {
-				mono(c, tag).FontSize(theme.TextMini).TextColor(theme.RoleText3)
+				mono(tag).Style(style.FontSize(theme.TextMini), style.TextColor(theme.RoleText3))
 			}
 		})
 		body()
 	})
 }
 
-// calOutcome is the finished run's headline: the default's latency, the
-// pick's, and the settings that make the difference.
-// calOutcome shows the before and after p50s: to glass when the display
-// phase measured it, otherwise to the decoded picture.
-func calOutcome(c *mui.Context, before, after float64, toGlass bool, rec defaults.UserOverrides) {
+// calOutcome is the finished run's headline: the before and after p50s,
+// to glass when the display phase measured it, otherwise to the decoded
+// picture, and the settings that make the difference.
+func calOutcome(before, after float64, toGlass bool, rec defaults.UserOverrides) {
 	ms := func(v float64) string {
 		if v <= 0 {
 			return "—"
@@ -476,46 +576,46 @@ func calOutcome(c *mui.Context, before, after float64, toGlass bool, rec default
 	if toGlass {
 		span, note = "to glass", "p50 to glass: from the host’s capture to the picture on this screen."
 	}
-	mui.Column(c).FillWidth().Gap(theme.Space3).Padding(theme.Space4, calPad).Radius(theme.RadiusMd).
-		Background(theme.RoleWell).Border(1, theme.RoleBorder.Mix(theme.RoleAccent, 0.35)).Children(func() {
-		mui.Row(c).FillWidth().Gap(theme.Space5).AlignItems(mui.End).Wrap().Children(func() {
-			mui.Column(c).Gap(2).Label("Before " + ms(before) + " milliseconds " + span).Children(func() {
-				caption(c, "BEFORE · DEFAULTS")
-				mui.Row(c).Gap(6).AlignItems(mui.Baseline).Children(func() {
-					mono(c, ms(before)).FontSize(theme.TextDisplay).TextColor(theme.RoleText2)
-					mono(c, "ms").FontSize(theme.TextBody).TextColor(theme.RoleText3)
+	mui.Column().Style(style.Width(style.Fill), style.Gap(theme.Space3), style.Padding(theme.Space4, calPad), style.Radius(theme.RadiusMd),
+		style.Background(theme.RoleWell), style.BorderWidth(1), style.BorderColor(theme.RoleBorder.Mix(theme.RoleAccent, 0.35))).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space5), style.Align(style.End), style.Wrap(true)).Children(func() {
+			mui.Column().Label("Before " + ms(before) + " milliseconds " + span).Style(style.Gap(2)).Children(func() {
+				caption("BEFORE · DEFAULTS")
+				mui.Row().Style(style.Gap(6), style.Align(style.Baseline)).Children(func() {
+					mono(ms(before)).Style(style.FontSize(theme.TextDisplay), style.TextColor(theme.RoleText2))
+					mono("ms").Style(style.FontSize(theme.TextBody), style.TextColor(theme.RoleText3))
 				})
 			})
-			mui.Icon(c, theme.IconChevronRight).Size(20, 20).TextColor(theme.RoleText3).Margin(0, 0, 6)
-			mui.Column(c).Gap(2).Label("After " + ms(after) + " milliseconds " + span).Children(func() {
-				caption(c, "AFTER · AUTO-TUNED").TextColor(theme.RoleAccent)
-				mui.Row(c).Gap(6).AlignItems(mui.Baseline).Children(func() {
-					mono(c, ms(after)).FontSize(theme.TextReadout).TextColor(theme.RoleAccent)
-					mono(c, "ms").FontSize(theme.TextBody).TextColor(theme.RoleText3)
+			mui.Icon(theme.IconChevronRight).Style(style.Width(20), style.Height(20), style.TextColor(theme.RoleText3), style.Margin(0, 0, 6))
+			mui.Column().Label("After " + ms(after) + " milliseconds " + span).Style(style.Gap(2)).Children(func() {
+				caption("AFTER · AUTO-TUNED").Style(style.TextColor(theme.RoleAccent))
+				mui.Row().Style(style.Gap(6), style.Align(style.Baseline)).Children(func() {
+					mono(ms(after)).Style(style.FontSize(theme.TextReadout), style.TextColor(theme.RoleAccent))
+					mono("ms").Style(style.FontSize(theme.TextBody), style.TextColor(theme.RoleText3))
 				})
 			})
-			mui.Spacer(c)
+			mui.Spacer()
 			if before > 0 && after > 0 {
 				d := before - after
 				text, col := fmt.Sprintf("%s ms faster · %.0f%% lower", formatMs(d), 100*d/before), theme.RoleDirect
 				if d < 0.05 {
 					text, col = "No faster than the defaults", theme.RoleText2
 				}
-				mono(c, text).FontSize(theme.TextBody).TextColor(col).Margin(0, 0, 6)
+				mono(text).Style(style.FontSize(theme.TextBody), style.TextColor(col), style.Margin(0, 0, 6))
 			}
 		})
-		caption(c, note).FillWidth()
-		divider(c)
+		caption(note).Style(style.Width(style.Fill))
+		divider()
 		chips := recommendedChips(rec)
-		mui.Row(c).FillWidth().Gap(theme.Space2).AlignItems(mui.Center).Wrap().Children(func() {
-			label(c, "Recommended").FontWeight(600).FontSize(12).TextColor(theme.RoleText2)
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Align(style.Center), style.Wrap(true)).Children(func() {
+			label("Recommended").Style(style.FontWeight(600), style.FontSize(12), style.TextColor(theme.RoleText2))
 			if len(chips) == 0 {
-				caption(c, "the defaults are already the best pick on this route")
+				caption("the defaults are already the best pick on this route")
 			}
 			for _, ch := range chips {
-				mui.Box(c).Height(22).PaddingX(theme.Space2).AlignItems(mui.Center).Radius(theme.RadiusXs).
-					Background(theme.RoleRaised).Border(1, theme.RoleBorderStrong).Children(func() {
-					mono(c, ch).FontSize(theme.TextCaption)
+				mui.Box().Style(style.Height(22), style.PaddingX(theme.Space2), style.Align(style.Center), style.Radius(theme.RadiusXs),
+					style.Background(theme.RoleRaised), style.BorderWidth(1), style.BorderColor(theme.RoleBorderStrong)).Children(func() {
+					mono(ch).Style(style.FontSize(theme.TextCaption))
 				})
 			}
 		})
@@ -523,7 +623,7 @@ func calOutcome(c *mui.Context, before, after float64, toGlass bool, rec default
 }
 
 // calLink is the route as calibration measured it.
-func calLink(c *mui.Context, l *CalibrationLink) {
+func calLink(l *CalibrationLink) {
 	queue := "no limit"
 	if l.QueueDatagrams > 0 {
 		queue = fmt.Sprintf("%d dgrams · %d Mbps", l.QueueDatagrams, l.DrainMbps)
@@ -536,26 +636,26 @@ func calLink(c *mui.Context, l *CalibrationLink) {
 	if l.LossPct >= 1 {
 		lossCol = theme.RoleRelay
 	}
-	calSection(c, "ROUTE", "", func() {
-		mui.Row(c).FillWidth().Gap(theme.Space2).Wrap().Children(func() {
-			calTile(c, "Path", func() { routeChip(c, l.PathKind) })
-			calTile(c, "Round trip", func() { calValue(c, rtt, theme.RoleText) })
-			calTile(c, "Jitter", func() { calValue(c, formatMs(l.JitterMs)+" ms", theme.RoleText) })
-			calTile(c, "Bandwidth", func() { calValue(c, formatMbps(l.BandwidthMbps)+" Mbps", theme.RoleText) })
-			calTile(c, "Loss", func() { calValue(c, fmt.Sprintf("%.1f%%", l.LossPct), lossCol) })
-			calTile(c, "Receive queue", func() { calValue(c, queue, theme.RoleText) })
+	calSection("ROUTE", "", func() {
+		mui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Wrap(true)).Children(func() {
+			calTile("Path", func() { routeChip(l.PathKind) })
+			calTile("Round trip", func() { calValue(rtt, theme.RoleText) })
+			calTile("Jitter", func() { calValue(formatMs(l.JitterMs)+" ms", theme.RoleText) })
+			calTile("Bandwidth", func() { calValue(formatMbps(l.BandwidthMbps)+" Mbps", theme.RoleText) })
+			calTile("Loss", func() { calValue(fmt.Sprintf("%.1f%%", l.LossPct), lossCol) })
+			calTile("Receive queue", func() { calValue(queue, theme.RoleText) })
 		})
 	})
 }
 
-func calValue(c *mui.Context, s string, col mui.Color) {
-	mono(c, s).FontSize(theme.TextBody).TextColor(col)
+func calValue(s string, col style.Color) {
+	mono(s).Style(style.FontSize(theme.TextBody), style.TextColor(col))
 }
 
-func calTile(c *mui.Context, title string, body func()) {
-	mui.Column(c).Height(52).PaddingX(theme.Space3).Gap(6).Justify(mui.Center).Radius(theme.RadiusSm).
-		Background(theme.RoleWell).Label("Route " + strings.ToLower(title)).Children(func() {
-		caption(c, title).SingleLine()
+func calTile(title string, body func()) {
+	mui.Column().Label("Route "+strings.ToLower(title)).Style(style.Height(52), style.PaddingX(theme.Space3), style.Gap(6),
+		style.Justify(style.Center), style.Radius(theme.RadiusSm), style.Background(theme.RoleWell)).Children(func() {
+		caption(title).Style(style.SingleLine(true))
 		body()
 	})
 }
@@ -570,13 +670,13 @@ type calCol struct {
 // calCell is a table cell, in a colour when tinted.
 type calCell struct {
 	text string
-	col  mui.Color
+	col  style.Color
 	tint bool
 }
 
 func plain(s string) calCell { return calCell{text: s} }
 
-func tinted(s string, col mui.Color) calCell { return calCell{text: s, col: col, tint: true} }
+func tinted(s string, col style.Color) calCell { return calCell{text: s, col: col, tint: true} }
 
 type calRow struct {
 	cells []calCell
@@ -586,36 +686,38 @@ type calRow struct {
 }
 
 // calTable draws rows under cols, the best row marked with the ember.
-func calTable(c *mui.Context, name string, cols []calCol, rows []calRow) {
-	cell := func(i int, text string, col mui.Color, size float32, weight int) {
+func calTable(name string, cols []calCol, rows []calRow) {
+	cell := func(i int, text string, col style.Color, size float32, weight int) {
 		cc := cols[i]
-		box := mui.Row(c).Height(26).AlignItems(mui.Center).Shrink(0)
+		box := mui.Row().Style(style.Height(26), style.Align(style.Center), style.NoShrink(true), style.PaddingEnd(theme.Space2))
 		if cc.width == 0 {
-			box.Grow(1).Shrink(1).MinWidth(0)
+			box.Style(style.Grow(1), style.Shrink(1), style.MinWidth(0))
 		} else {
-			box.Width(cc.width)
+			box.Style(style.Width(cc.width))
 		}
 		if cc.right {
-			box.Justify(mui.End)
+			box.Style(style.Justify(style.End))
 		}
-		box.PaddingEnd(theme.Space2).Children(func() {
-			mono(c, text).FontSize(size).TextColor(col).FontWeight(weight)
+		box.Children(func() {
+			mono(text).Style(style.FontSize(size), style.TextColor(col), style.FontWeight(weight))
 		})
 	}
-	mui.Column(c).FillWidth().Radius(theme.RadiusSm).Border(1, theme.RoleBorder).Clip().Label(name).Children(func() {
-		mui.Row(c).FillWidth().PaddingX(theme.Space3).Background(theme.RoleWell).Children(func() {
+	mui.Column().Label(name).Style(style.Width(style.Fill), style.Radius(theme.RadiusSm), style.BorderWidth(1), style.BorderColor(theme.RoleBorder),
+		style.Overflow(style.Clip)).Children(func() {
+		mui.Row().Style(style.Width(style.Fill), style.PaddingX(theme.Space3), style.Background(theme.RoleWell)).Children(func() {
 			for i, cc := range cols {
 				cell(i, cc.title, theme.RoleText3, theme.TextMini, 500)
 			}
 		})
 		for _, r := range rows {
-			row := mui.Row(c).FillWidth().PaddingX(theme.Space3).AlignItems(mui.Center)
+			row := mui.Row().Style(style.Width(style.Fill), style.PaddingX(theme.Space3), style.Align(style.Center))
 			if r.best {
-				row.Background(theme.RoleAccent.Alpha(0.10))
+				row.Style(style.Background(theme.RoleAccent.Alpha(0.10)))
 			}
 			row.Children(func() {
 				if r.best {
-					mui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(2).Background(theme.RoleAccent)
+					mui.Box().Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Bottom(0), style.Width(2),
+						style.Background(theme.RoleAccent))
 				}
 				for i := range cols {
 					text, col := "", theme.RoleText
@@ -627,8 +729,8 @@ func calTable(c *mui.Context, name string, cols []calCol, rows []calRow) {
 					}
 					if r.err != "" && i > 0 {
 						if i == 1 {
-							mui.Row(c).Grow(1).Height(26).AlignItems(mui.Center).Children(func() {
-								mono(c, r.err).FontSize(theme.TextCaption).TextColor(theme.RoleFault).Shrink(1)
+							mui.Row().Style(style.Grow(1), style.Height(26), style.Align(style.Center)).Children(func() {
+								mono(r.err).Style(style.FontSize(theme.TextCaption), style.TextColor(theme.RoleFault), style.Shrink(1))
 							})
 						}
 						continue
@@ -657,7 +759,7 @@ var candidateCols = []calCol{
 	{"MBPS", 52, true}, {"BAD", 48, true}, {"SCORE", 56, true},
 }
 
-func calCandidates(c *mui.Context, cs []CalibrationCandidate) {
+func calCandidates(cs []CalibrationCandidate) {
 	if len(cs) == 0 {
 		return
 	}
@@ -680,8 +782,8 @@ func calCandidates(c *mui.Context, cs []CalibrationCandidate) {
 			plain(formatMbps(k.BitrateMbps)), bad, plain(formatMs(k.Score)),
 		}}
 	}
-	calSection(c, "CODEC CANDIDATES", "p50 ms · lower score wins", func() {
-		calTable(c, "Codec candidates", candidateCols, rows)
+	calSection("CODEC CANDIDATES", "p50 ms · lower score wins", func() {
+		calTable("Codec candidates", candidateCols, rows)
 	})
 }
 
@@ -690,19 +792,19 @@ var displayCols = []calCol{
 	{"GLASS", 64, true}, {"TOTAL", 64, true}, {"REFRESH", 72, true}, {"LOCK", 60, true},
 }
 
-func calDisplay(c *mui.Context, d *CalibrationDisplay) {
-	calSection(c, "DISPLAY", "present to glass, p50 ms", func() {
+func calDisplay(d *CalibrationDisplay) {
+	calSection("DISPLAY", "present to glass, p50 ms", func() {
 		switch d.Status {
 		case CalibrationDisplaySkipped, CalibrationDisplayUnavailable:
 			note := d.Note
 			if note == "" {
 				note = "The display phase did not measure this run."
 			}
-			infoWell(c, note)
+			infoWell(note)
 			return
 		}
 		if d.Note != "" {
-			caption(c, d.Note).FillWidth().TextColor(theme.RoleText2)
+			caption(d.Note).Style(style.Width(style.Fill), style.TextColor(theme.RoleText2))
 		}
 		rows := make([]calRow, len(d.Variants))
 		for i, v := range d.Variants {
@@ -730,52 +832,52 @@ func calDisplay(c *mui.Context, d *CalibrationDisplay) {
 			}
 			rows[i] = calRow{best: v.Best, err: v.Err, cells: []calCell{plain(v.Name), best, scan, calStat(v.Glass), calStat(v.Total), hz, lock}}
 		}
-		calTable(c, "Display variants", displayCols, rows)
+		calTable("Display variants", displayCols, rows)
 	})
 }
 
-func (a *App) calFooter(c *mui.Context, st CalibrationState, running, kept bool) {
-	mui.Row(c).FillWidth().Padding(theme.Space3, calPad).Gap(theme.Space2).AlignItems(mui.Center).Background(theme.RoleSurface).Children(func() {
-		switch {
-		case running:
-			caption(c, "About 40 seconds. The stream window opens for the display phase.").Shrink(1)
-			mui.Spacer(c)
-			if button(c, buttonSecondary, "Cancel", false).Clicked() {
-				a.backend.CancelCalibration()
-			}
-		case a.cal.startErr != "" || st.Err != "" || st.Cancelled:
-			mui.Spacer(c)
-			if button(c, buttonGhost, "Close", false).Clicked() {
-				a.closeCalibration()
-			}
-			if button(c, buttonPrimary, "Re-run", false).Clicked() {
-				a.startCalibration()
-			}
-		default:
-			if kept {
-				if button(c, buttonDestructive, "Reset calibration", false).Clicked() {
-					if err := a.backend.ResetCalibration(a.cal.hostID); err != nil {
-						a.cal.actErr = err.Error()
-					} else {
-						a.cal.actErr, a.cal.applied = "", false
-						a.cal.note = a.cal.hostName + " streams with the defaults again."
-					}
+// footKey is the footer's shape.
+type footKey struct {
+	running, failed, kept, result, applied bool
+}
+
+func (a *App) calFooter(v calView) {
+	kept := func() bool { a.tracks(); return len(a.backend.CalibrationStatus(a.calUI().hostID)) > 0 }
+	mui.Row().Style(style.Width(style.Fill), style.Padding(theme.Space3, calPad), style.Gap(theme.Space2), style.Align(style.Center),
+		style.Background(theme.RoleSurface)).Children(func() {
+		mui.DynamicOn(func() footKey {
+			return footKey{v.running(), v.failed(), kept(), v.st.Get().Result != nil, a.calUI().applied}
+		}, func(k footKey) {
+			switch {
+			case k.running:
+				caption("About 40 seconds. The stream window opens for the display phase.").Style(style.Shrink(1))
+				mui.Spacer()
+				button(buttonSecondary, "Cancel", false).OnClick(a.backend.CancelCalibration)
+			case k.failed:
+				mui.Spacer()
+				button(buttonGhost, "Close", false).OnClick(a.closeCalibration)
+				button(buttonPrimary, "Re-run", false).OnClick(a.startCalibration)
+			default:
+				if k.kept {
+					button(buttonDestructive, "Reset calibration", false).OnClick(func() {
+						if err := a.backend.ResetCalibration(a.cal.hostID); err != nil {
+							a.cal.actErr = err.Error()
+						} else {
+							a.cal.actErr, a.cal.applied = "", false
+							a.cal.note = a.cal.hostName + " streams with the defaults again."
+						}
+						a.bump()
+					})
 				}
+				mui.Spacer()
+				button(buttonGhost, "Close", false).OnClick(a.closeCalibration)
+				button(buttonSecondary, "Re-run", false).OnClick(a.startCalibration)
+				apply := "Apply"
+				if k.applied {
+					apply = "Applied"
+				}
+				button(buttonPrimary, apply, false).Disabled(!k.result || k.applied).OnClick(a.applyCalibration)
 			}
-			mui.Spacer(c)
-			if button(c, buttonGhost, "Close", false).Clicked() {
-				a.closeCalibration()
-			}
-			if button(c, buttonSecondary, "Re-run", false).Clicked() {
-				a.startCalibration()
-			}
-			apply := "Apply"
-			if a.cal.applied {
-				apply = "Applied"
-			}
-			if button(c, buttonPrimary, apply, false).Disabled(st.Result == nil || a.cal.applied).Clicked() {
-				a.applyCalibration()
-			}
-		}
+		})
 	})
 }
