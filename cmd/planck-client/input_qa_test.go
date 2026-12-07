@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/pkg/input"
 )
@@ -31,11 +32,11 @@ func TestCancelLetsGoOfEveryButton(t *testing.T) {
 	f, tt, got := barsForwarder(1920, 1080)
 	sys := &fakeButtons{held: map[input.Button]bool{}}
 	f.btnSys = sys
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	sys.held[input.ButtonRight], sys.held[input.ButtonLeft] = true, true
-	tt.PressButton(1, 400, 200)
-	tt.PressButton(0, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 1, 1)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	tt.CancelPress()
 	tt.Frame()
 	if b := buttonLog(*got); !slices.Equal(b, []string{"R+", "L+", "L-", "R-"}) {
@@ -50,16 +51,16 @@ func TestReleaseMissedOffTheWindowFoundOnReentry(t *testing.T) {
 	f, tt, got := barsForwarder(1920, 1080)
 	sys := &fakeButtons{held: map[input.Button]bool{}}
 	f.btnSys = sys
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	sys.held[input.ButtonRight], sys.held[input.ButtonLeft] = true, true
-	tt.PressButton(1, 400, 200)
-	tt.PressButton(0, 400, 200)
-	tt.Move(900, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 1, 1)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
+	tt.MoveTo(mui.Point{X: 900, Y: 200})
 	sys.held[input.ButtonLeft] = false
-	tt.ReleaseButton(0, 900, 200)
+	tt.ReleaseButton(mui.Point{X: 900, Y: 200}, 0)
 	sys.held[input.ButtonRight] = false
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	if b := buttonLog(*got); !slices.Equal(b, []string{"R+", "L+", "L-", "R-"}) {
 		t.Fatalf("sent %v, want the right let go on reentry", b)
@@ -71,13 +72,13 @@ func TestReleaseMissedOffTheWindowFoundOnReentry(t *testing.T) {
 // the move after it.
 func TestButtonLandsWhereItWasPressed(t *testing.T) {
 	f, tt, got := barsForwarder(1920, 1080)
-	tt.Move(300, 200)
+	tt.MoveTo(mui.Point{X: 300, Y: 200})
 	tt.Frame()
-	tt.PressButton(1, 300, 200)
+	tt.PressButton(mui.Point{X: 300, Y: 200}, 1, 1)
 	tt.Frame()
 	*got = nil
 	f.observe(mui.InputEvent{Kind: mui.InputPointerDown, Button: 0, X: 400, Y: 200})
-	tt.Move(600, 200)
+	tt.MoveTo(mui.Point{X: 600, Y: 200})
 	tt.Frame()
 	at := func(x float32) string {
 		nx, _ := mapPointer(x, 200, 800, 400, 1920, 1080, 1600, 800)
@@ -94,10 +95,11 @@ func hudForwarder() (*inputForwarder, *mui.Tester, *[]input.Event) {
 	got := &[]input.Event{}
 	f := &inputForwarder{send: func(ev input.Event) { *got = append(*got, ev) },
 		video: func() (int, int, int, int) { return 1920, 1080, 1600, 800 }}
-	tt := mui.NewTester(func(c *mui.Context) {
-		mui.Box(c).Fill().Children(func() {
-			f.view(c)
-			mui.Box(c).Absolute().Left(300).Top(100).Size(100, 50).Label("hud").HandleInput(func(mui.InputEvent) bool { return true })
+	tt := mui.NewTester(func() {
+		mui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			f.view()
+			mui.Box().Label("hud").Style(s.Position(s.Absolute), s.Left(300), s.Top(100), s.Width(100), s.Height(50)).
+				OnPointer(func(mui.PointerEvent) {}).OnScroll(func(mui.ScrollEvent) bool { return true })
 		})
 	}, 800, 400)
 	return f, tt, got
@@ -108,20 +110,20 @@ func hudForwarder() (*inputForwarder, *mui.Tester, *[]input.Event) {
 // there, does not reach the host; one clicked on the picture does.
 func TestSideButtonOnEnteringHUDStaysLocal(t *testing.T) {
 	f, tt, got := hudForwarder()
-	tt.Move(350, 200)
+	tt.MoveTo(mui.Point{X: 350, Y: 200})
 	tt.Frame()
 	f.sideButton(input.ButtonX1, true)
 	f.sideButton(input.ButtonX1, false)
-	tt.Move(350, 120)
+	tt.MoveTo(mui.Point{X: 350, Y: 120})
 	tt.Frame()
 	if b := buttonLog(*got); len(b) != 0 {
 		t.Fatalf("a side click on the overlay sent %v", b)
 	}
-	tt.Move(350, 200)
+	tt.MoveTo(mui.Point{X: 350, Y: 200})
 	tt.Frame()
 	f.sideButton(input.ButtonX1, true)
 	tt.Frame()
-	tt.Move(350, 120)
+	tt.MoveTo(mui.Point{X: 350, Y: 120})
 	f.sideButton(input.ButtonX1, false)
 	tt.Frame()
 	if b := buttonLog(*got); !slices.Equal(b, []string{"X1+", "X1-"}) {
@@ -133,11 +135,11 @@ func TestSideButtonOnEnteringHUDStaysLocal(t *testing.T) {
 // the pointer back on the picture before the next frame, stays local.
 func TestSideClickOnHUDBeforeLeaving(t *testing.T) {
 	f, tt, got := hudForwarder()
-	tt.Move(350, 120)
+	tt.MoveTo(mui.Point{X: 350, Y: 120})
 	tt.Frame()
 	f.sideButton(input.ButtonX2, true)
 	f.sideButton(input.ButtonX2, false)
-	tt.Move(350, 200)
+	tt.MoveTo(mui.Point{X: 350, Y: 200})
 	tt.Frame()
 	if b := buttonLog(*got); len(b) != 0 {
 		t.Fatalf("a side click on the overlay sent %v", b)

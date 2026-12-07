@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/pkg/input"
 )
@@ -18,16 +19,16 @@ func TestDragSendsMovesBetweenPressAndRelease(t *testing.T) {
 	f := &inputForwarder{send: func(ev input.Event) { got = append(got, ev) },
 		video: func() (int, int, int, int) { return 5120, 1440, 1600, 800 }}
 	tt := mui.NewTester(f.view, 800, 400)
-	tt.Move(100, 150)
+	tt.MoveTo(mui.Point{X: 100, Y: 150})
 	tt.Frame()
 	got = nil
-	tt.PressButton(0, 100, 150)
+	tt.PressButton(mui.Point{X: 100, Y: 150}, 0, 1)
 	tt.Frame()
 	for _, p := range [][2]float32{{150, 170}, {200, 190}, {300, 220}} {
-		tt.Move(p[0], p[1])
+		tt.MoveTo(mui.Point{X: p[0], Y: p[1]})
 		tt.Frame()
 	}
-	tt.ReleaseButton(0, 300, 220)
+	tt.ReleaseButton(mui.Point{X: 300, Y: 220}, 0)
 	tt.Frame()
 
 	var kinds []string
@@ -60,10 +61,10 @@ func TestDragSendsMovesBetweenPressAndRelease(t *testing.T) {
 	}
 	// The press frame sends the move first when the pointer moved since.
 	got = nil
-	tt.Move(400, 200)
-	tt.PressButton(0, 400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	tt.Frame()
-	tt.ReleaseButton(0, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 0)
 	tt.Frame()
 	if len(got) != 3 || got[0].Type != input.TypeMouseMoveAbs || got[1].Type != input.TypeMouseButton || !got[1].Button.Pressed {
 		t.Fatalf("press after a move: %+v, want the move, then the press", got)
@@ -79,10 +80,10 @@ func TestPointerMapsFromAnOffsetView(t *testing.T) {
 	// drawable; 32:9 letterboxed is rows 175..625, points 87.5..312.5.
 	f := &inputForwarder{send: func(ev input.Event) { got = append(got, ev) },
 		video: func() (int, int, int, int) { return 5120, 1440, 1600, 800 }}
-	tt := mui.NewTester(func(c *mui.Context) {
-		mui.Column(c).Fill().Children(func() {
-			mui.Box(c).Height(28).FillWidth()
-			mui.Box(c).Grow(1).FillWidth().Children(func() { f.view(c) })
+	tt := mui.NewTester(func() {
+		mui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			mui.Box().Style(s.Height(28), s.Width(s.Fill))
+			mui.Box().Style(s.Grow(1), s.Width(s.Fill)).Children(func() { f.view() })
 		})
 	}, 800, 428)
 	for _, c := range []struct {
@@ -97,7 +98,7 @@ func TestPointerMapsFromAnOffsetView(t *testing.T) {
 		{400, 20, [2]int{}, false},
 	} {
 		got = nil
-		tt.Move(c.x, c.y)
+		tt.MoveTo(mui.Point{X: c.x, Y: c.y})
 		tt.Frame()
 		if !c.on {
 			if len(got) != 0 {

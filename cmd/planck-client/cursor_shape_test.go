@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 
 	"github.com/planckdotgg/planck/pkg/input"
@@ -171,12 +172,13 @@ func TestCapturedCursor(t *testing.T) {
 }
 
 // pictureView is the stream view of f with a button over its top-left
-// corner, as the stream's overlay puts one over the picture.
-func pictureView(f *inputForwarder) func(c *mui.Context) {
-	return func(c *mui.Context) {
-		mui.Box(c).Fill().Children(func() {
-			f.view(c)
-			mui.Box(c).Absolute().Left(100).Top(20).Size(60, 60).Label("Menu")
+// corner, as the stream's overlay puts one over the picture: a button,
+// as a box that takes no input lets the pointer through to the view.
+func pictureView(f *inputForwarder) func() {
+	return func() {
+		mui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			f.view()
+			mui.ButtonBase().Label("Menu").Style(style.Position(style.Absolute), style.Left(100), style.Top(20), style.Width(60), style.Height(60))
 		})
 	}
 }
@@ -196,16 +198,16 @@ func TestStreamViewHidesUICursor(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		x, y float32
-		ui   mui.Cursor
+		ui   style.CursorShape
 		last string
 	}{
-		{"the picture, the host's cursor hidden", 400, 200, mui.CursorNone, "set none"},
-		{"the overlay's button", 120, 40, mui.CursorDefault, "unset"},
-		{"the picture again", 300, 300, mui.CursorNone, "set none"},
-		{"a bar", 20, 200, mui.CursorDefault, "unset"},
+		{"the picture, the host's cursor hidden", 400, 200, style.CursorNone, "set none"},
+		{"the overlay's button", 120, 40, style.CursorDefault, "unset"},
+		{"the picture again", 300, 300, style.CursorNone, "set none"},
+		{"a bar", 20, 200, style.CursorDefault, "unset"},
 	} {
 		*sent = nil
-		tt.Move(c.x, c.y)
+		tt.MoveTo(mui.Point{X: c.x, Y: c.y})
 		tt.Frame()
 		tt.Frame()
 		calls := cur.take()
@@ -215,15 +217,15 @@ func TestStreamViewHidesUICursor(t *testing.T) {
 		if sys.mode != pointerFree || sys.hides != 0 {
 			t.Fatalf("%s: held %d, hidden %d", c.name, sys.mode, sys.hides)
 		}
-		if c.ui == mui.CursorNone && len(ofType(*sent, input.TypeMouseMoveAbs)) == 0 {
+		if c.ui == style.CursorNone && len(ofType(*sent, input.TypeMouseMoveAbs)) == 0 {
 			t.Fatalf("%s: no absolute move sent", c.name)
 		}
 	}
 	f.lock.setHost(wire.CursorState{Visible: true, HasPos: true, X: 1, Y: 1})
-	tt.Move(400, 210)
+	tt.MoveTo(mui.Point{X: 400, Y: 210})
 	tt.Frame()
 	tt.Frame()
-	if calls := cur.take(); tt.Cursor() != mui.CursorNone || calls[len(calls)-1] != "set a" {
+	if calls := cur.take(); tt.Cursor() != style.CursorNone || calls[len(calls)-1] != "set a" {
 		t.Fatalf("host's shape: UI cursor %d, calls %q", tt.Cursor(), calls)
 	}
 }

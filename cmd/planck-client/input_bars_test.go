@@ -33,19 +33,19 @@ func TestPointerOverBarsSendsNothing(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, tt, got := barsForwarder(c.fw, c.fh)
-			tt.Move(c.x, c.y)
+			tt.MoveTo(mui.Point{X: c.x, Y: c.y})
 			tt.Frame()
-			tt.Move(c.x+2, c.y+2)
+			tt.MoveTo(mui.Point{X: c.x + 2, Y: c.y + 2})
 			tt.Frame()
-			tt.PressButton(0, c.x, c.y)
+			tt.PressButton(mui.Point{X: c.x, Y: c.y}, 0, 1)
 			tt.Frame()
-			tt.ReleaseButton(0, c.x, c.y)
+			tt.ReleaseButton(mui.Point{X: c.x, Y: c.y}, 0)
 			tt.Frame()
-			tt.PressButton(1, c.x, c.y)
+			tt.PressButton(mui.Point{X: c.x, Y: c.y}, 1, 1)
 			tt.Frame()
-			tt.ReleaseButton(1, c.x, c.y)
+			tt.ReleaseButton(mui.Point{X: c.x, Y: c.y}, 1)
 			tt.Frame()
-			tt.Scroll(c.x, c.y, 0, 120)
+			tt.Scroll(mui.Point{X: c.x, Y: c.y}, 0, 120)
 			tt.Frame()
 			if len(*got) != 0 {
 				t.Fatalf("events sent from the bar: %+v", *got)
@@ -69,7 +69,7 @@ func TestPointerOnPictureMapsEdgeToEdge(t *testing.T) {
 		{755, 399.99, input.MouseMoveAbs{X: 65535, Y: 65535}},
 	} {
 		*got = nil
-		tt.Move(c.x, c.y)
+		tt.MoveTo(mui.Point{X: c.x, Y: c.y})
 		tt.Frame()
 		if len(*got) != 1 || (*got)[0].Type != input.TypeMouseMoveAbs {
 			t.Fatalf("move to %v, %v: %+v", c.x, c.y, *got)
@@ -86,12 +86,12 @@ func TestPointerOnPictureMapsEdgeToEdge(t *testing.T) {
 // and dragged onto the picture presses nothing.
 func TestDragOntoBarReleases(t *testing.T) {
 	_, tt, got := barsForwarder(1920, 1080)
-	tt.Move(400, 200)
-	tt.PressButton(0, 400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	tt.Frame()
-	tt.Move(10, 200)
+	tt.MoveTo(mui.Point{X: 10, Y: 200})
 	tt.Frame()
-	tt.ReleaseButton(0, 10, 200)
+	tt.ReleaseButton(mui.Point{X: 10, Y: 200}, 0)
 	tt.Frame()
 	want := []input.Event{
 		{Type: input.TypeMouseMoveAbs, MouseAbs: input.MouseMoveAbs{X: 32767, Y: 32767}},
@@ -109,12 +109,12 @@ func TestDragOntoBarReleases(t *testing.T) {
 	}
 
 	*got = nil
-	tt.Move(10, 200)
-	tt.PressButton(0, 10, 200)
+	tt.MoveTo(mui.Point{X: 10, Y: 200})
+	tt.PressButton(mui.Point{X: 10, Y: 200}, 0, 1)
 	tt.Frame()
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
-	tt.ReleaseButton(0, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 0)
 	tt.Frame()
 	for _, ev := range *got {
 		if ev.Type == input.TypeMouseButton {

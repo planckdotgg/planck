@@ -17,7 +17,7 @@ func TestInputForwarder(t *testing.T) {
 	tt := mui.NewTester(f.view, 800, 600)
 	take := func() []input.Event { out := got; got = nil; return out }
 
-	tt.Move(400, 150)
+	tt.MoveTo(mui.Point{X: 400, Y: 150})
 	tt.Frame()
 	if ev := take(); len(ev) != 1 || ev[0].Type != input.TypeMouseMoveAbs || ev[0].MouseAbs.X != 32767 || ev[0].MouseAbs.Y != 16383 {
 		t.Fatalf("move: %+v", ev)
@@ -27,9 +27,9 @@ func TestInputForwarder(t *testing.T) {
 		t.Fatalf("no move sent again: %+v", ev)
 	}
 
-	tt.PressButton(1, 400, 150)
+	tt.PressButton(mui.Point{X: 400, Y: 150}, 1, 1)
 	tt.Frame()
-	tt.ReleaseButton(1, 400, 150)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 150}, 1)
 	tt.Frame()
 	want := []input.Event{
 		{Type: input.TypeMouseButton, Button: input.MouseButton{Button: input.ButtonRight, Pressed: true}},
@@ -173,7 +173,7 @@ func TestInputForwarderFollowsPicture(t *testing.T) {
 	move := func(x, y float32) input.MouseMoveAbs {
 		t.Helper()
 		got = nil
-		tt.Move(x, y)
+		tt.MoveTo(mui.Point{X: x, Y: y})
 		tt.Frame()
 		if len(got) != 1 {
 			t.Fatalf("move to %v, %v: %+v", x, y, got)
@@ -186,7 +186,7 @@ func TestInputForwarderFollowsPicture(t *testing.T) {
 	}
 	// The window goes full screen on a 32:9 display while the old frames
 	// still show: pillarboxed until the host's new size arrives.
-	tt.SetSize(2560, 720)
+	tt.Resize(2560, 720)
 	dw, dh = 5120, 1440
 	if m := move(640, 360); m.X != 0 || m.Y != 32767 {
 		t.Fatalf("full screen, old frame, pillar edge: %+v", m)

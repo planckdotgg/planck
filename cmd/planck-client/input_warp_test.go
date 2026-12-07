@@ -19,7 +19,7 @@ func TestWarpedPointerSendsNoStalePlace(t *testing.T) {
 	tt.Frame()
 	l.setHost(wire.CursorState{Captured: true})
 	tt.Frame()
-	tt.Move(300, 100)
+	tt.MoveTo(mui.Point{X: 300, Y: 100})
 	tt.Frame()
 	take()
 
@@ -32,7 +32,7 @@ func TestWarpedPointerSendsNoStalePlace(t *testing.T) {
 		}
 	}
 
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	abs := ofType(take(), input.TypeMouseMoveAbs)
 	if len(abs) != 1 || abs[0].MouseAbs.X < 32000 || abs[0].MouseAbs.X > 33500 {
@@ -45,7 +45,7 @@ func TestWarpedPointerSendsNoStalePlace(t *testing.T) {
 // even where it matches the last sent before.
 func TestReleaseFromRelativeSendsPlace(t *testing.T) {
 	l, _, tt, take := lockedForwarder(t)
-	tt.Move(300, 100)
+	tt.MoveTo(mui.Point{X: 300, Y: 100})
 	tt.Frame()
 	if abs := ofType(take(), input.TypeMouseMoveAbs); len(abs) != 1 {
 		t.Fatalf("sent %+v, want the first place", abs)
@@ -71,7 +71,7 @@ func TestStreamEndForgetsWarp(t *testing.T) {
 	tt.Frame()
 	l.setHost(wire.CursorState{Captured: true})
 	tt.Frame()
-	tt.Move(300, 100)
+	tt.MoveTo(mui.Point{X: 300, Y: 100})
 	tt.Frame()
 	l.setHost(wire.CursorState{Visible: true, Captured: true, HasPos: true, X: 65535, Y: 65535})
 	tt.Frame()
@@ -92,7 +92,7 @@ func TestStreamEndForgetsWarp(t *testing.T) {
 // frame sends its place, though it matches the last sent.
 func TestRelativeBetweenFramesSendsPlace(t *testing.T) {
 	l, _, tt, take := lockedForwarder(t)
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	if abs := ofType(take(), input.TypeMouseMoveAbs); len(abs) != 1 {
 		t.Fatalf("sent %+v, want the first place", abs)
@@ -112,7 +112,7 @@ func TestStreamEndForgetsUnseenWarp(t *testing.T) {
 	f, tt, got := barsForwarder(1920, 1080)
 	l := newPointerLock(&fakePointer{t: t}, f.send)
 	f.lock = l
-	tt.Move(300, 100)
+	tt.MoveTo(mui.Point{X: 300, Y: 100})
 	tt.Frame()
 	l.setLocked(true)
 	if n, _, _ := l.lastWarp(); n != 1 {
@@ -139,16 +139,16 @@ func TestUnconfirmedWarpSendsLivePlace(t *testing.T) {
 	tt.Frame()
 	l.setHost(wire.CursorState{Captured: true})
 	tt.Frame()
-	tt.Move(300, 100)
+	tt.MoveTo(mui.Point{X: 300, Y: 100})
 	tt.Frame()
 	l.setHost(wire.CursorState{Visible: true, Captured: true, HasPos: true, X: 65535, Y: 65535})
 	tt.Frame()
 	if n, _, _ := l.lastWarp(); n != 0 {
 		t.Fatalf("%d warps counted, none made", n)
 	}
-	tt.PressButton(0, 300, 100)
+	tt.PressButton(mui.Point{X: 300, Y: 100}, 0, 1)
 	tt.Frame()
-	tt.ReleaseButton(0, 300, 100)
+	tt.ReleaseButton(mui.Point{X: 300, Y: 100}, 0)
 	tt.Frame()
 	tt.Frame()
 	abs := ofType(take(), input.TypeMouseMoveAbs)
@@ -171,11 +171,11 @@ func TestUnconfirmedWarpSendsLivePlace(t *testing.T) {
 // goes as usual.
 func TestReleaseWarpIgnoresStaleJitter(t *testing.T) {
 	l, _, tt, take := lockedForwarder(t)
-	tt.Move(600, 100)
+	tt.MoveTo(mui.Point{X: 600, Y: 100})
 	tt.Frame()
 	l.setHost(wire.CursorState{Captured: true})
 	tt.Frame()
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	take()
 
@@ -185,7 +185,7 @@ func TestReleaseWarpIgnoresStaleJitter(t *testing.T) {
 	if len(abs) != 1 || abs[0].MouseAbs.X < 16000 || abs[0].MouseAbs.X > 16800 || abs[0].MouseAbs.Y < 16000 || abs[0].MouseAbs.Y > 16800 {
 		t.Fatalf("on the release sent %+v, want the host's place", abs)
 	}
-	tt.Move(399.75, 200.25)
+	tt.MoveTo(mui.Point{X: 399.75, Y: 200.25})
 	tt.Frame()
 	tt.Frame()
 	for _, ev := range ofType(take(), input.TypeMouseMoveAbs) {
@@ -193,7 +193,7 @@ func TestReleaseWarpIgnoresStaleJitter(t *testing.T) {
 			t.Fatalf("a stale event sent %+v, the picture's centre", ev.MouseAbs)
 		}
 	}
-	tt.Move(230, 110)
+	tt.MoveTo(mui.Point{X: 230, Y: 110})
 	tt.Frame()
 	abs = ofType(take(), input.TypeMouseMoveAbs)
 	if len(abs) != 1 || abs[0].MouseAbs.X > 17500 || abs[0].MouseAbs.Y > 18500 {
@@ -217,11 +217,11 @@ func clockedForwarder(t *testing.T, now *time.Time) (*pointerLock, *mui.Tester, 
 // relativeAtCentre takes the pointer relative and leaves MyGo with it at
 // the picture's centre, as relative mode holds it.
 func relativeAtCentre(l *pointerLock, tt *mui.Tester, take func() []input.Event) {
-	tt.Move(600, 100)
+	tt.MoveTo(mui.Point{X: 600, Y: 100})
 	tt.Frame()
 	l.setHost(wire.CursorState{Captured: true})
 	tt.Frame()
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	take()
 }
@@ -237,7 +237,7 @@ func TestReleaseAtCentreSendsSmallMove(t *testing.T) {
 	tt.Frame()
 	take()
 	now = now.Add(5 * time.Millisecond)
-	tt.Move(401, 200)
+	tt.MoveTo(mui.Point{X: 401, Y: 200})
 	tt.Frame()
 	abs := ofType(take(), input.TypeMouseMoveAbs)
 	if len(abs) != 1 || abs[0].MouseAbs.X < 32820 || abs[0].MouseAbs.X > 32920 {
@@ -258,7 +258,7 @@ func TestReleaseWarpPinEnds(t *testing.T) {
 	take()
 
 	now = now.Add(warpPinWindow / 2)
-	tt.Move(399.75, 200.25)
+	tt.MoveTo(mui.Point{X: 399.75, Y: 200.25})
 	tt.Frame()
 	if abs := ofType(take(), input.TypeMouseMoveAbs); len(abs) != 0 {
 		t.Fatalf("a stale event inside the window sent %+v", abs)
@@ -269,7 +269,7 @@ func TestReleaseWarpPinEnds(t *testing.T) {
 	if abs := ofType(take(), input.TypeMouseMoveAbs); len(abs) != 0 {
 		t.Fatalf("a still mouse after the window sent %+v", abs)
 	}
-	tt.Move(400.75, 200.25)
+	tt.MoveTo(mui.Point{X: 400.75, Y: 200.25})
 	tt.Frame()
 	abs := ofType(take(), input.TypeMouseMoveAbs)
 	if len(abs) != 1 || abs[0].MouseAbs.X < 32700 || abs[0].MouseAbs.X > 33000 {

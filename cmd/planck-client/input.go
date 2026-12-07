@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/gpusurface"
+	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui"
 	"github.com/planckdotgg/planck/pkg/input"
@@ -22,7 +23,7 @@ type inputForwarder struct {
 	send func(input.Event)
 	// picture draws the frames in the view, where the surface has the UI
 	// draw them (Linux picture mode); nil draws nothing.
-	picture func(c *mui.Context)
+	picture func()
 	// video is the size of the picture shown and of the drawable it shows
 	// in, in pixels; nil, or zeros, map the pointer over the whole view.
 	video func() (fw, fh, dw, dh int)
@@ -50,7 +51,14 @@ type inputForwarder struct {
 	named []mui.Key
 	// over is whether the host has the pointer's position x, y.
 	over bool
-	x, y uint16
+	// px, py is where the pointer was last over the view, pOver whether
+	// that is inside it, and hovered whether the view, not what is over
+	// it, has the pointer.
+	px, py         float32
+	pOver, hovered bool
+	// noCursor hides the UI's cursor over the view.
+	noCursor *mui.Signal[bool]
+	x, y     uint16
 	// relative is whether the last frame found the pointer held relative,
 	// which moves the host's cursor where no place sent says.
 	relative bool
@@ -140,27 +148,63 @@ type framePointer struct {
 // every press is on the picture. Over the picture, not under the overlay,
 // the view asks the UI for no cursor of its own while the lock shows the
 // host's there (pointerLock.pictureCursor).
-func (f *inputForwarder) view(c *mui.Context) {
-	c.Key("planck-stream-input")
-	el := mui.Box(c).Fill().Label("Stream")
-	el.HandleInput(f.handle)
-	el.ObserveInput(f.observe)
+//
+// MyGo 1.0 makes the view once. What the view did as each frame built
+// it, step does in a frame loop that runs in every frame while the view
+// lasts: the system tells of the buttons, the lock and immersive mode
+// between events, which only a frame looks at. A frame with nothing
+// changed lays out and paints nothing.
+func (f *inputForwarder) view() {
+	c := mui.Current()
+	f.noCursor = mui.NewSignal(false)
+	el := mui.Box().Label("Stream").Style(s.Width(s.Fill), s.Height(s.Fill), s.When(f.noCursor, s.Cursor(s.CursorNone)))
+	f.live.Store(true)
+	mui.OnFrame(func(mui.Frame) bool {
+		f.step(c, el)
+		return true
+	})
 	// Taking presses, the view gets the releases of the button pressed
 	// last wherever the pointer goes; the observer gets those over it.
-	el.Pressed()
+	el.OnPointer(func(ev mui.PointerEvent) {
+		f.pointerAt(ev.X, ev.Y, el)
+		if ev.Kind == mui.PointerRelease || ev.Kind == mui.PointerCancel {
+			f.observe(mui.InputEvent{Kind: mui.InputPointerUp, Button: ev.Button, X: ev.X, Y: ev.Y, Canceled: ev.Kind == mui.PointerCancel})
+		}
+	})
+	el.ObserveInput(f.observe)
+	el.OnPointerMove(func(x, y float32) { f.pointerAt(x, y, el) })
+	el.OnHover(func(in bool) { f.hovered = in })
+	el.OnScroll(func(ev mui.ScrollEvent) bool { return f.scroll(ev.X, ev.Y, ev.DX, ev.DY) })
+	if f.picture != nil {
+		el.Children(f.picture)
+	}
+}
+
+// pointerAt keeps where the pointer is over the view el, at x, y in its
+// box.
+func (f *inputForwarder) pointerAt(x, y float32, el mui.Element) {
+	b := el.Bounds()
+	f.px, f.py = x, y
+	f.pOver = x >= 0 && y >= 0 && x <= b.W && y <= b.H
+}
+
+// step sends what changed since the last frame: the keys, the buttons and
+// the pointer.
+func (f *inputForwarder) step(c *mui.Context, el mui.Element) {
 	if f.btnSys != nil && !f.btnStarted {
 		f.btnSys.start()
 		f.btnStarted = true
 	}
-	active := c.WindowActive()
-	f.keysFrame(c.CodesDown(), c.KeysDown(), active)
-	x, y, over := el.PointerPosition()
+	active := c.WindowActive().Peek()
+	f.keysFrame(mui.Untrack(c.CodesDown), mui.Untrack(c.KeysDown), active)
+	x, y, over := f.px, f.py, f.pOver
 	rawX, rawY, rawOver := x, y, over
-	hovered := el.Hovered()
+	hovered := f.hovered
 	b := el.Bounds()
 	f.bw, f.bh = b.W, b.H
 	fw, fh, dw, dh := f.videoSize()
 	relative := false
+	noCursor := false
 	if f.lock != nil {
 		pic := pictureRect(b.W, b.H, fw, fh, dw, dh)
 		pic.X, pic.Y = pic.X+b.X, pic.Y+b.Y
@@ -174,10 +218,9 @@ func (f *inputForwarder) view(c *mui.Context) {
 		}
 		f.relative = relative
 		onPic := over && hovered && b.W > 0 && b.H > 0 && onPicture(x, y, b.W, b.H, fw, fh, dw, dh)
-		if f.lock.pictureCursor(onPic) != cursorLocal {
-			el.Cursor(mui.CursorNone)
-		}
+		noCursor = f.lock.pictureCursor(onPic) != cursorLocal
 	}
+	f.noCursor.Set(noCursor)
 	f.dock.sync(active, f.lock != nil && f.lock.held() != pointerFree)
 	in := relative
 	var at framePointer
@@ -187,7 +230,6 @@ func (f *inputForwarder) view(c *mui.Context) {
 		at.ok = true
 	}
 	reaches := over && hovered && x >= 0 && y >= 0 && x <= b.W && y <= b.H
-	f.live.Store(true)
 	held := f.buttons
 	f.buttonsFrame(active, active && (relative || in && reaches), !relative, at)
 	sent := false
@@ -199,9 +241,6 @@ func (f *inputForwarder) view(c *mui.Context) {
 		f.traceFrame(rawX, rawY, rawOver, relative, b.W > 0 && b.H > 0, at, in || held|f.buttons != 0, sent)
 	}
 	f.over = in || (over && held|f.buttons != 0)
-	if f.picture != nil {
-		el.Children(func() { f.picture(c) })
-	}
 }
 
 // warpPinSlop is how far, in DIPs, from where MyGo had the pointer at a
@@ -262,16 +301,6 @@ func (f *inputForwarder) moveAbs(x, y uint16) bool {
 	}
 	f.x, f.y, f.over = x, y, true
 	return sent
-}
-
-// handle takes the wheel, and sees the releases MyGo gives the view as the
-// one pressed.
-func (f *inputForwarder) handle(ev mui.InputEvent) bool {
-	if ev.Kind == mui.InputPointerUp {
-		f.observe(ev)
-		return false
-	}
-	return f.scroll(ev)
 }
 
 // observe queues each button's press over the view, and its release, with
@@ -441,23 +470,20 @@ func wheelDIPs() float32 {
 // scroll sends the wheel turned over the picture, or anywhere while the
 // pointer is held relative; a touchpad's finer scrolling adds up to whole
 // units.
-func (f *inputForwarder) scroll(ev mui.InputEvent) bool {
-	if ev.Kind != mui.InputScroll {
-		return false
-	}
+func (f *inputForwarder) scroll(px, py, dx, dy float32) bool {
 	if f.lock == nil || f.lock.held() != pointerRelative {
 		fw, fh, dw, dh := f.videoSize()
-		if f.bw <= 0 || f.bh <= 0 || !onPicture(ev.X, ev.Y, f.bw, f.bh, fw, fh, dw, dh) {
+		if f.bw <= 0 || f.bh <= 0 || !onPicture(px, py, f.bw, f.bh, fw, fh, dw, dh) {
 			if itrace.On() {
-				inputtrace.Emit(itrace, "client_input", clientInputRec{Event: "wheel", RawDX: float64(ev.DX), RawDY: float64(ev.DY),
+				inputtrace.Emit(itrace, "client_input", clientInputRec{Event: "wheel", RawDX: float64(dx), RawDY: float64(dy),
 					Mode: f.mode().String(), SentKind: "suppressed", Suppress: "off_picture"})
 			}
 			return false
 		}
 	}
 	k := input.WheelNotch / wheelDIPs()
-	f.wx += ev.DX * k
-	f.wy -= ev.DY * k
+	f.wx += dx * k
+	f.wy -= dy * k
 	x, y := whole(float64(f.wx)), whole(float64(f.wy))
 	if x != 0 || y != 0 {
 		f.wx -= float32(x)
@@ -465,7 +491,7 @@ func (f *inputForwarder) scroll(ev mui.InputEvent) bool {
 		f.send(input.Event{Type: input.TypeMouseWheel, Wheel: input.MouseWheel{DX: x, DY: y}})
 	}
 	if itrace.On() {
-		r := clientInputRec{Event: "wheel", RawDX: float64(ev.DX), RawDY: float64(ev.DY), Mode: f.mode().String(), SentKind: "wheel",
+		r := clientInputRec{Event: "wheel", RawDX: float64(dx), RawDY: float64(dy), Mode: f.mode().String(), SentKind: "wheel",
 			SentDX: int32(x), SentDY: int32(y)}
 		if x == 0 && y == 0 {
 			r.SentKind, r.Suppress = "suppressed", "under_one_unit"

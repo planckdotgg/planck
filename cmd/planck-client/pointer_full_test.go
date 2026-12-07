@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/pkg/input"
 	"github.com/planckdotgg/planck/pkg/wire"
 )
@@ -120,7 +121,7 @@ func TestForwarderFullScreenHiddenCursor(t *testing.T) {
 		t.Fatalf("mode %d, options %#x", sys.mode, p.opts)
 	}
 	*got = nil
-	tt.Move(300, 100)
+	tt.MoveTo(mui.Point{X: 300, Y: 100})
 	tt.Frame()
 	f.lock.motion(-40, 3)
 	tt.Frame()

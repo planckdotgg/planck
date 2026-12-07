@@ -47,9 +47,9 @@ func runChord(f *inputForwarder, tt *mui.Tester, x, y float32, steps []chordStep
 		case s.same:
 			f.observe(mui.InputEvent{Kind: kind, Button: s.button, X: x, Y: y})
 		case s.down:
-			tt.PressButton(s.button, x, y)
+			tt.PressButton(mui.Point{X: x, Y: y}, s.button, 1)
 		default:
-			tt.ReleaseButton(s.button, x, y)
+			tt.ReleaseButton(mui.Point{X: x, Y: y}, s.button)
 		}
 	}
 	tt.Frame()
@@ -81,7 +81,7 @@ func TestChordedButtonsReachHostIndependently(t *testing.T) {
 	for _, c := range cases {
 		t.Run("free/"+c.name, func(t *testing.T) {
 			f, tt, got := barsForwarder(1920, 1080)
-			tt.Move(400, 200)
+			tt.MoveTo(mui.Point{X: 400, Y: 200})
 			tt.Frame()
 			runChord(f, tt, 400, 200, c.steps)
 			if b := buttonLog(*got); !slices.Equal(b, c.want) {
@@ -93,7 +93,7 @@ func TestChordedButtonsReachHostIndependently(t *testing.T) {
 			f.lock = newPointerLock(&fakePointer{t: t}, f.send)
 			tt.Frame()
 			f.lock.setHost(wire.CursorState{Captured: true})
-			tt.Move(400, 200)
+			tt.MoveTo(mui.Point{X: 400, Y: 200})
 			tt.Frame()
 			*got = nil
 			runChord(f, tt, 400, 200, c.steps)
@@ -110,22 +110,22 @@ func TestChordWithMotion(t *testing.T) {
 	l, _, tt, take := lockedForwarder(t)
 	tt.Frame()
 	l.setHost(wire.CursorState{Captured: true})
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	take()
-	tt.PressButton(1, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 1, 1)
 	tt.Frame()
 	l.motion(5, 0)
 	tt.Frame()
-	tt.PressButton(0, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	tt.Frame()
 	l.motion(-2, 3)
 	l.motion(0, 4)
 	tt.Frame()
-	tt.ReleaseButton(0, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 0)
 	tt.Frame()
 	l.motion(1, 1)
-	tt.ReleaseButton(1, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 1)
 	tt.Frame()
 	var log []string
 	for _, ev := range take() {
@@ -166,24 +166,24 @@ func TestChordReleasedOffTheWindow(t *testing.T) {
 	f, tt, got := barsForwarder(1920, 1080)
 	sys := &fakeButtons{held: map[input.Button]bool{}}
 	f.btnSys = sys
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	sys.held[input.ButtonRight], sys.held[input.ButtonLeft] = true, true
-	tt.PressButton(1, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 1, 1)
 	tt.Frame()
-	tt.PressButton(0, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	tt.Frame()
-	tt.Move(900, 200)
+	tt.MoveTo(mui.Point{X: 900, Y: 200})
 	tt.Frame()
 	sys.held[input.ButtonLeft] = false
-	tt.ReleaseButton(0, 900, 200)
+	tt.ReleaseButton(mui.Point{X: 900, Y: 200}, 0)
 	tt.Frame()
 	tt.Frame()
 	if b := buttonLog(*got); !slices.Equal(b, []string{"R+", "L+", "L-"}) {
 		t.Fatalf("right still held off the window: sent %v", b)
 	}
 	sys.held[input.ButtonRight] = false
-	tt.ReleaseButton(1, 900, 200)
+	tt.ReleaseButton(mui.Point{X: 900, Y: 200}, 1)
 	tt.Frame()
 	if b := buttonLog(*got); !slices.Equal(b, []string{"R+", "L+", "L-", "R-"}) {
 		t.Fatalf("sent %v, want the right let go too", b)
@@ -200,23 +200,23 @@ func TestFocusLossLetsGoOfButtons(t *testing.T) {
 	l, _, tt, take := lockedForwarder(t)
 	tt.Frame()
 	l.setHost(wire.CursorState{Captured: true})
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	take()
-	tt.PressButton(1, 400, 200)
-	tt.PressButton(0, 400, 200)
-	tt.PressButton(2, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 1, 1)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 2, 1)
 	tt.Frame()
 	tt.SetWindowActive(false)
 	tt.Frame()
-	tt.ReleaseButton(0, 400, 200)
-	tt.ReleaseButton(1, 400, 200)
-	tt.ReleaseButton(2, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 0)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 1)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 2)
 	tt.Frame()
 	if b := buttonLog(take()); !slices.Equal(b, []string{"R+", "L+", "M+", "L-", "R-", "M-"}) {
 		t.Fatalf("sent %v", b)
 	}
-	tt.PressButton(0, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	tt.Frame()
 	if b := buttonLog(take()); len(b) != 0 {
 		t.Fatalf("a press in an inactive window sent %v", b)
@@ -230,34 +230,34 @@ func TestSideButtonsOnMac(t *testing.T) {
 	f, tt, got := barsForwarder(1920, 1080)
 	sys := &fakeButtons{held: map[input.Button]bool{}}
 	f.btnSys = sys
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
 	press := func(b input.Button, down bool) {
 		sys.next, sys.held[b] = b, down
 		if down {
-			tt.PressButton(2, 400, 200)
+			tt.PressButton(mui.Point{X: 400, Y: 200}, 2, 1)
 		} else {
-			tt.ReleaseButton(2, 400, 200)
+			tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 2)
 		}
 		tt.Frame()
 	}
 	sys.held[input.ButtonRight] = true
-	tt.PressButton(1, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 1, 1)
 	tt.Frame()
 	press(input.ButtonX1, true)
 	press(input.ButtonMiddle, true)
 	press(input.ButtonX2, true)
 	sys.held[input.ButtonLeft] = true
-	tt.PressButton(0, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	tt.Frame()
 	press(input.ButtonX1, false)
 	sys.held[input.ButtonLeft] = false
-	tt.ReleaseButton(0, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 0)
 	tt.Frame()
 	press(input.ButtonX2, false)
 	press(input.ButtonMiddle, false)
 	sys.held[input.ButtonRight] = false
-	tt.ReleaseButton(1, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 1)
 	tt.Frame()
 	want := []string{"R+", "X1+", "M+", "X2+", "L+", "X1-", "L-", "X2-", "M-", "R-"}
 	if b := buttonLog(*got); !slices.Equal(b, want) {
@@ -273,7 +273,7 @@ func TestSideButtonsFromRawInput(t *testing.T) {
 	f, tt, got := barsForwarder(1920, 1080)
 	notified := 0
 	f.notify = func() { notified++ }
-	tt.Move(20, 200)
+	tt.MoveTo(mui.Point{X: 20, Y: 200})
 	tt.Frame()
 	f.sideButton(input.ButtonX1, true)
 	f.sideButton(input.ButtonX1, false)
@@ -281,9 +281,9 @@ func TestSideButtonsFromRawInput(t *testing.T) {
 	if b := buttonLog(*got); len(b) != 0 {
 		t.Fatalf("a side button over a bar sent %v", b)
 	}
-	tt.Move(400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
 	tt.Frame()
-	tt.PressButton(1, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 1, 1)
 	tt.Frame()
 	done := make(chan struct{})
 	go func() {
@@ -292,11 +292,11 @@ func TestSideButtonsFromRawInput(t *testing.T) {
 	}()
 	<-done
 	tt.Frame()
-	tt.PressButton(0, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	tt.Frame()
-	tt.ReleaseButton(0, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 0)
 	f.sideButton(input.ButtonX2, false)
-	tt.ReleaseButton(1, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 1)
 	tt.Frame()
 	want := []string{"R+", "X2+", "L+", "L-", "X2-", "R-"}
 	if b := buttonLog(*got); !slices.Equal(b, want) {
@@ -324,13 +324,13 @@ func TestReleaseMissedBetweenFrames(t *testing.T) {
 	f, tt, got := barsForwarder(1920, 1080)
 	sys := &fakeButtons{held: map[input.Button]bool{input.ButtonRight: true, input.ButtonLeft: true}}
 	f.btnSys = sys
-	tt.Move(400, 200)
-	tt.PressButton(1, 400, 200)
-	tt.PressButton(0, 400, 200)
+	tt.MoveTo(mui.Point{X: 400, Y: 200})
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 1, 1)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	sys.held[input.ButtonLeft] = false
-	tt.ReleaseButton(0, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 0)
 	sys.held[input.ButtonRight] = false
-	tt.Move(410, 200)
+	tt.MoveTo(mui.Point{X: 410, Y: 200})
 	tt.Frame()
 	if b := buttonLog(*got); !slices.Equal(b, []string{"R+", "L+", "L-", "R-"}) {
 		t.Fatalf("sent %v, want the right let go", b)

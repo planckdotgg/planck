@@ -5,6 +5,7 @@ package main
 import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/gpusurface"
+	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 
 	"github.com/planckdotgg/planck/internal/ui"
@@ -44,14 +45,13 @@ func (h *surfaceHost) close() { h.surf.Close() }
 
 // picture draws the newest frame under the overlay, fitted, in picture
 // mode; on Wayland the subsurface shows them and it draws nothing.
-func (h *surfaceHost) picture(c *mui.Context) {
+func (h *surfaceHost) picture() {
 	b := h.surf.Bitmap()
 	if b == nil {
 		return
 	}
 	h.surf.Refresh()
-	mui.Image(c, b).Absolute().Left(0).Top(0).Right(0).Bottom(0).Fit(mui.Contain).
-		Background(mui.RGBA(0, 0, 0, 1)).IgnoreInput(true)
+	mui.Image(b).Fit(mui.Contain).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0), s.Background(s.RGBA(0, 0, 0, 1))).IgnoreInput(true)
 }
 
 // localEncoders lists the GPUs with an encoder backend, by name.

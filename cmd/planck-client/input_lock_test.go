@@ -42,14 +42,14 @@ func TestLockedPointerSendsMotionNotPlaces(t *testing.T) {
 		t.Fatalf("held over %+v, want the picture, not its bars", sys.area)
 	}
 	take()
-	tt.Move(300, 100)
+	tt.MoveTo(mui.Point{X: 300, Y: 100})
 	tt.Frame()
 	l.motion(3, -4)
-	tt.PressButton(0, 20, 200)
+	tt.PressButton(mui.Point{X: 20, Y: 200}, 0, 1)
 	tt.Frame()
-	tt.ReleaseButton(0, 20, 200)
+	tt.ReleaseButton(mui.Point{X: 20, Y: 200}, 0)
 	tt.Frame()
-	tt.Scroll(20, 200, 0, -wheelDIPs())
+	tt.Scroll(mui.Point{X: 20, Y: 200}, 0, -wheelDIPs())
 	tt.Frame()
 	got := take()
 	if abs := ofType(got, input.TypeMouseMoveAbs); len(abs) != 0 {
@@ -76,16 +76,16 @@ func TestClickOnPictureRelocks(t *testing.T) {
 	l.setLocked(false)
 	tt.Frame()
 	take()
-	tt.PressButton(0, 20, 200)
+	tt.PressButton(mui.Point{X: 20, Y: 200}, 0, 1)
 	tt.Frame()
-	tt.ReleaseButton(0, 20, 200)
+	tt.ReleaseButton(mui.Point{X: 20, Y: 200}, 0)
 	tt.Frame()
 	if sys.mode != pointerFree || l.locked() {
 		t.Fatal("a click on a bar took the lock")
 	}
-	tt.PressButton(0, 400, 200)
+	tt.PressButton(mui.Point{X: 400, Y: 200}, 0, 1)
 	tt.Frame()
-	tt.ReleaseButton(0, 400, 200)
+	tt.ReleaseButton(mui.Point{X: 400, Y: 200}, 0)
 	tt.Frame()
 	if sys.mode != pointerRelative {
 		t.Fatal("a click on the picture did not take the lock")
@@ -118,10 +118,10 @@ func TestFocusLossFreesPointer(t *testing.T) {
 func TestWheelOnPicture(t *testing.T) {
 	_, tt, got := barsForwarder(1920, 1080)
 	tt.Frame()
-	tt.Scroll(400, 200, 0, wheelDIPs())
+	tt.Scroll(mui.Point{X: 400, Y: 200}, 0, wheelDIPs())
 	tt.Frame()
 	for range 3 {
-		tt.Scroll(400, 200, wheelDIPs()/3, 0)
+		tt.Scroll(mui.Point{X: 400, Y: 200}, wheelDIPs()/3, 0)
 		tt.Frame()
 	}
 	want := []input.Event{

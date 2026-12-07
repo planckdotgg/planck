@@ -7,7 +7,6 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/gpusurface"
-	mui "github.com/egoist/mygo/ui"
 
 	"github.com/planckdotgg/planck/internal/ui"
 	"github.com/planckdotgg/planck/pkg/capture/dxgi"
@@ -58,7 +57,7 @@ func (h *surfaceHost) resizeSurface(p *player.Player, _ *videoView) error { retu
 func (h *surfaceHost) close() { h.surf.Close() }
 
 // picture draws nothing: the surface shows the frames itself.
-func (h *surfaceHost) picture(*mui.Context) {}
+func (h *surfaceHost) picture() {}
 
 // windowPixels is the window's content size in pixels: its DIPs at the
 // window's DPI.

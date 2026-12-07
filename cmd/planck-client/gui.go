@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	mui "github.com/egoist/mygo/ui"
 
 	"github.com/planckdotgg/planck/assets"
 	"github.com/planckdotgg/planck/internal/calibrate"
@@ -305,9 +304,9 @@ func (v *videoView) detach() { v.win.Store(nil) }
 
 // picture draws the stream's frames in the view where its surface has the
 // UI draw them (Linux picture mode), nothing elsewhere.
-func (v *videoView) picture(c *mui.Context) {
+func (v *videoView) picture() {
 	if s := v.cur.Load(); s != nil {
-		s.host.picture(c)
+		s.host.picture()
 	}
 }
 
