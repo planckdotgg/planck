@@ -10,39 +10,31 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// MyGo's Linux backend is GTK 3, loaded with purego; the surface opens the
-// same libraries (already loaded) for the handles under a GtkWindow*: its
-// GdkWindow, the wl_display and wl_surface on Wayland, the XID on X11, and
-// the GtkGLArea or GtkDrawingArea MyGo draws the window's content in.
+// MyGo's Linux backend is GTK 4, loaded with purego; the surface opens the
+// same library (already loaded, GDK is part of it) for the handles under a
+// GtkWindow*: its GdkSurface, the wl_display and wl_surface on Wayland, the
+// XID on X11, and the MyGoWidget MyGo draws the window's content in. It
+// must never load GTK 3: both in one process clash in the GType system.
 var gtk struct {
 	once sync.Once
 	err  error
 
-	widgetGetWindow, windowGetDisplay, widgetTranslate, widgetWidth, widgetHeight uintptr
-	widgetScale, containerChildren, listFree, typeName, checkInstanceIsA          uintptr
-	waylandDisplayType, waylandWLDisplay, waylandWLSurface, waylandSeat           uintptr
-	displayGetDefaultSeat, x11Window, x11Display                                  uintptr
-	widgetIsRealized, windowPeekChildren, windowGetUserData                       uintptr
+	widgetIsRealized, widgetGetNative, nativeGetSurface, nativeSurfaceTransform uintptr
+	widgetComputePoint, widgetWidth, widgetHeight, widgetScale                  uintptr
+	widgetFirstChild, widgetNextSibling, surfaceGetDisplay                      uintptr
+	typeName, checkInstanceIsA                                                  uintptr
+	waylandDisplayType, waylandWLDisplay, waylandWLSurface, waylandSeat         uintptr
+	displayGetDefaultSeat, x11Window, x11Display                                uintptr
 }
 
 func loadGTK() error {
 	gtk.once.Do(func() {
-		g, err := purego.Dlopen("libgtk-3.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-		if err != nil {
-			gtk.err = err
-			return
-		}
-		d, err := purego.Dlopen("libgdk-3.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		g, err := purego.Dlopen("libgtk-4.so.1", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
 			gtk.err = err
 			return
 		}
 		o, err := purego.Dlopen("libgobject-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-		if err != nil {
-			gtk.err = err
-			return
-		}
-		gl, err := purego.Dlopen("libglib-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
 			gtk.err = err
 			return
@@ -53,26 +45,26 @@ func loadGTK() error {
 			name string
 			opt  bool
 		}{
-			{g, &gtk.widgetGetWindow, "gtk_widget_get_window", false},
-			{g, &gtk.widgetTranslate, "gtk_widget_translate_coordinates", false},
-			{g, &gtk.widgetWidth, "gtk_widget_get_allocated_width", false},
-			{g, &gtk.widgetHeight, "gtk_widget_get_allocated_height", false},
-			{g, &gtk.widgetScale, "gtk_widget_get_scale_factor", false},
 			{g, &gtk.widgetIsRealized, "gtk_widget_get_realized", false},
-			{g, &gtk.containerChildren, "gtk_container_get_children", false},
-			{d, &gtk.windowGetDisplay, "gdk_window_get_display", false},
-			{d, &gtk.windowPeekChildren, "gdk_window_peek_children", false},
-			{d, &gtk.windowGetUserData, "gdk_window_get_user_data", false},
-			{d, &gtk.displayGetDefaultSeat, "gdk_display_get_default_seat", false},
-			{d, &gtk.waylandDisplayType, "gdk_wayland_display_get_type", true},
-			{d, &gtk.waylandWLDisplay, "gdk_wayland_display_get_wl_display", true},
-			{d, &gtk.waylandWLSurface, "gdk_wayland_window_get_wl_surface", true},
-			{d, &gtk.waylandSeat, "gdk_wayland_seat_get_wl_seat", true},
-			{d, &gtk.x11Window, "gdk_x11_window_get_xid", true},
-			{d, &gtk.x11Display, "gdk_x11_display_get_xdisplay", true},
+			{g, &gtk.widgetGetNative, "gtk_widget_get_native", false},
+			{g, &gtk.nativeGetSurface, "gtk_native_get_surface", false},
+			{g, &gtk.nativeSurfaceTransform, "gtk_native_get_surface_transform", false},
+			{g, &gtk.widgetComputePoint, "gtk_widget_compute_point", false},
+			{g, &gtk.widgetWidth, "gtk_widget_get_width", false},
+			{g, &gtk.widgetHeight, "gtk_widget_get_height", false},
+			{g, &gtk.widgetScale, "gtk_widget_get_scale_factor", false},
+			{g, &gtk.widgetFirstChild, "gtk_widget_get_first_child", false},
+			{g, &gtk.widgetNextSibling, "gtk_widget_get_next_sibling", false},
+			{g, &gtk.surfaceGetDisplay, "gdk_surface_get_display", false},
+			{g, &gtk.displayGetDefaultSeat, "gdk_display_get_default_seat", false},
+			{g, &gtk.waylandDisplayType, "gdk_wayland_display_get_type", true},
+			{g, &gtk.waylandWLDisplay, "gdk_wayland_display_get_wl_display", true},
+			{g, &gtk.waylandWLSurface, "gdk_wayland_surface_get_wl_surface", true},
+			{g, &gtk.waylandSeat, "gdk_wayland_seat_get_wl_seat", true},
+			{g, &gtk.x11Window, "gdk_x11_surface_get_xid", true},
+			{g, &gtk.x11Display, "gdk_x11_display_get_xdisplay", true},
 			{o, &gtk.typeName, "g_type_name_from_instance", false},
 			{o, &gtk.checkInstanceIsA, "g_type_check_instance_is_a", false},
-			{gl, &gtk.listFree, "g_list_free", false},
 		} {
 			sym, err := purego.Dlsym(f.lib, f.name)
 			if err != nil && !f.opt {
@@ -95,7 +87,7 @@ func call(fn uintptr, args ...uintptr) uintptr {
 }
 
 // Native is what the surface found under a MyGo window. Area's position
-// and size are in the window's DIPs, relative to the toplevel GdkWindow,
+// and size are in the window's DIPs, relative to the toplevel GdkSurface,
 // which on Wayland is the toplevel wl_surface's origin, shadow included.
 type Native struct {
 	// Wayland is set when GDK runs on Wayland; otherwise it runs on X11.
@@ -106,12 +98,13 @@ type Native struct {
 	// XDisplay and XID are GTK's Display* and the toplevel's window, on
 	// X11.
 	XDisplay, XID uintptr
-	// GdkWindow is the toplevel's; Area is the GtkWidget MyGo draws the
-	// content in, and EventWindow the GdkWindow MyGo sets its cursors on.
-	GdkWindow, Area, EventWindow uintptr
-	AreaX, AreaY                 int
-	AreaW, AreaH                 int
-	Scale                        int
+	// GdkSurface is the toplevel's. Area is the MyGoWidget MyGo draws the
+	// content in: GTK 4 sets cursors on widgets (gtk_widget_set_cursor),
+	// and one set on Area wins over MyGo's, on the widget around it.
+	GdkSurface, Area uintptr
+	AreaX, AreaY     int
+	AreaW, AreaH     int
+	Scale            int
 }
 
 // NativeOf finds the handles under window, a GtkWindow* as
@@ -124,15 +117,18 @@ func NativeOf(window uintptr) (Native, error) {
 	if window == 0 || call(gtk.widgetIsRealized, window)&1 == 0 {
 		return Native{}, errors.New("gpusurface: the window is not realized")
 	}
-	n := Native{GdkWindow: call(gtk.widgetGetWindow, window)}
-	if n.GdkWindow == 0 {
-		return Native{}, errors.New("gpusurface: the window has no GdkWindow")
+	var n Native
+	if native := call(gtk.widgetGetNative, window); native != 0 {
+		n.GdkSurface = call(gtk.nativeGetSurface, native)
 	}
-	display := call(gtk.windowGetDisplay, n.GdkWindow)
+	if n.GdkSurface == 0 {
+		return Native{}, errors.New("gpusurface: the window has no GdkSurface")
+	}
+	display := call(gtk.surfaceGetDisplay, n.GdkSurface)
 	if gtk.waylandDisplayType != 0 && call(gtk.checkInstanceIsA, display, call(gtk.waylandDisplayType))&1 != 0 {
 		n.Wayland = true
 		n.WLDisplay = call(gtk.waylandWLDisplay, display)
-		n.WLSurface = call(gtk.waylandWLSurface, n.GdkWindow)
+		n.WLSurface = call(gtk.waylandWLSurface, n.GdkSurface)
 		if seat := call(gtk.displayGetDefaultSeat, display); seat != 0 && gtk.waylandSeat != 0 {
 			n.WLSeat = call(gtk.waylandSeat, seat)
 		}
@@ -140,62 +136,49 @@ func NativeOf(window uintptr) (Native, error) {
 			return Native{}, errors.New("gpusurface: GTK gave no Wayland surface")
 		}
 	} else if gtk.x11Window != 0 {
-		n.XID = call(gtk.x11Window, n.GdkWindow)
+		n.XID = call(gtk.x11Window, n.GdkSurface)
 		n.XDisplay = call(gtk.x11Display, display)
 	}
 	n.Area = findArea(window)
 	if n.Area == 0 {
 		n.Area = window
 	}
-	n.EventWindow = eventWindow(n.Area)
 	n.layout(window)
 	return n, nil
 }
 
-// layout reads the area's place in the toplevel. Main thread.
+// graphenePoint is graphene_point_t.
+type graphenePoint struct{ X, Y float32 }
+
+// layout reads the area's place in the toplevel's surface: its place in
+// the window's native, moved by where the native's widget is in its
+// surface (the shadow of a window GTK decorates itself). Main thread.
 func (n *Native) layout(window uintptr) {
-	var x, y int32
-	if n.Area != window {
-		call(gtk.widgetTranslate, n.Area, window, 0, 0, uintptr(unsafe.Pointer(&x)), uintptr(unsafe.Pointer(&y)))
+	var tx, ty float64
+	if native := call(gtk.widgetGetNative, window); native != 0 {
+		call(gtk.nativeSurfaceTransform, native, uintptr(unsafe.Pointer(&tx)), uintptr(unsafe.Pointer(&ty)))
+		var in, out graphenePoint
+		if call(gtk.widgetComputePoint, n.Area, native, uintptr(unsafe.Pointer(&in)), uintptr(unsafe.Pointer(&out)))&1 != 0 {
+			tx += float64(out.X)
+			ty += float64(out.Y)
+		}
 	}
-	n.AreaX, n.AreaY = int(x), int(y)
+	n.AreaX, n.AreaY = int(tx), int(ty)
 	n.AreaW, n.AreaH = int(int32(call(gtk.widgetWidth, n.Area))), int(int32(call(gtk.widgetHeight, n.Area)))
 	n.Scale = max(int(int32(call(gtk.widgetScale, n.Area))), 1)
 }
 
-// findArea is the first GtkGLArea or GtkDrawingArea under w, depth first.
+// findArea is the first MyGoWidget under w, depth first.
 func findArea(w uintptr) uintptr {
-	switch typeName(w) {
-	case "GtkGLArea", "GtkDrawingArea":
+	if typeName(w) == "MyGoWidget" {
 		return w
 	}
-	if typeName(w) == "" || !isContainer(w) {
-		return 0
-	}
-	list := call(gtk.containerChildren, w)
-	defer call(gtk.listFree, list)
-	for l := list; l != 0; l = *(*uintptr)(ptr(l + 8)) { // GList: data 0, next 8
-		if a := findArea(*(*uintptr)(ptr(l))); a != 0 {
+	for c := call(gtk.widgetFirstChild, w); c != 0; c = call(gtk.widgetNextSibling, c) {
+		if a := findArea(c); a != 0 {
 			return a
 		}
 	}
 	return 0
-}
-
-var containerType = struct {
-	once sync.Once
-	t    uintptr
-}{}
-
-func isContainer(w uintptr) bool {
-	containerType.once.Do(func() {
-		if g, err := purego.Dlopen("libgtk-3.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL); err == nil {
-			if sym, err := purego.Dlsym(g, "gtk_container_get_type"); err == nil {
-				containerType.t = call(sym)
-			}
-		}
-	})
-	return containerType.t != 0 && call(gtk.checkInstanceIsA, w, containerType.t)&1 != 0
 }
 
 func typeName(w uintptr) string {
@@ -211,22 +194,3 @@ func typeName(w uintptr) string {
 }
 
 func ptr(a uintptr) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(&a)) }
-
-// eventWindow is the GdkWindow area's events and cursor are on: a
-// GtkGLArea's own input-only child of its parent's window, else that
-// window (as MyGo's surface.eventWindow finds it).
-func eventWindow(area uintptr) uintptr {
-	win := call(gtk.widgetGetWindow, area)
-	if win == 0 {
-		return 0
-	}
-	for l := call(gtk.windowPeekChildren, win); l != 0; l = *(*uintptr)(ptr(l + 8)) {
-		child := *(*uintptr)(ptr(l))
-		var owner uintptr
-		call(gtk.windowGetUserData, child, uintptr(unsafe.Pointer(&owner)))
-		if owner == area {
-			return child
-		}
-	}
-	return win
-}

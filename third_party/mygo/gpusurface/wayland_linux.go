@@ -132,7 +132,7 @@ func newWaySurface(s *Surface, opts Options) (*waySurface, error) {
 		w.close()
 		return nil, err
 	}
-	if g, err := purego.Dlopen("libgtk-3.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL); err == nil {
+	if g, err := purego.Dlopen("libgtk-4.so.1", purego.RTLD_NOW|purego.RTLD_GLOBAL); err == nil {
 		w.draw, _ = purego.Dlsym(g, "gtk_widget_queue_draw")
 	}
 	go q.Run()

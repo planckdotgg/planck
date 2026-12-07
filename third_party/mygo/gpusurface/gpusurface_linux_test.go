@@ -98,46 +98,50 @@ func TestPictureModeCopiesP010HighBits(t *testing.T) {
 	}
 }
 
-// gtkWindow opens a GTK 3 window of w x h on whatever display GDK picks,
+// gtkWindow opens a GTK 4 window of w x h on whatever display GDK picks,
 // shown and realized, on the calling (locked) thread; iterate runs GTK's
 // main loop a while.
 func gtkWindow(t *testing.T, w, h int) (win uintptr, iterate func(time.Duration)) {
 	if os.Getenv("WAYLAND_DISPLAY") == "" && os.Getenv("DISPLAY") == "" {
 		t.Skip("no display")
 	}
-	g, err := purego.Dlopen("libgtk-3.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	g, err := purego.Dlopen("libgtk-4.so.1", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	if err != nil {
-		t.Skip("no GTK 3:", err)
+		t.Skip("no GTK 4:", err)
+	}
+	gl, err := purego.Dlopen("libglib-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Skip("no GLib:", err)
 	}
 	var (
-		initCheck     func(argc, argv uintptr) bool
-		windowNew     func(kind int32) uintptr
+		initCheck     func() bool
+		windowNew     func() uintptr
 		setDefault    func(win uintptr, w, h int32)
-		showAll       func(win uintptr)
-		iterationDo   func(block bool) bool
-		widgetDestroy func(win uintptr)
+		present       func(win uintptr)
+		iterationDo   func(ctx uintptr, block bool) bool
+		windowDestroy func(win uintptr)
 	)
 	purego.RegisterLibFunc(&initCheck, g, "gtk_init_check")
 	purego.RegisterLibFunc(&windowNew, g, "gtk_window_new")
 	purego.RegisterLibFunc(&setDefault, g, "gtk_window_set_default_size")
-	purego.RegisterLibFunc(&showAll, g, "gtk_widget_show_all")
-	purego.RegisterLibFunc(&iterationDo, g, "gtk_main_iteration_do")
-	purego.RegisterLibFunc(&widgetDestroy, g, "gtk_widget_destroy")
-	if !initCheck(0, 0) {
+	purego.RegisterLibFunc(&present, g, "gtk_window_present")
+	purego.RegisterLibFunc(&iterationDo, gl, "g_main_context_iteration")
+	purego.RegisterLibFunc(&windowDestroy, g, "gtk_window_destroy")
+	if !initCheck() {
 		t.Skip("GTK found no display")
 	}
-	win = windowNew(0)
+	win = windowNew()
 	setDefault(win, int32(w), int32(h))
-	showAll(win)
+	present(win)
 	iterate = func(d time.Duration) {
 		for end := time.Now().Add(d); time.Now().Before(end); {
-			if !iterationDo(false) {
+			if !iterationDo(0, false) {
 				time.Sleep(time.Millisecond)
 			}
 		}
 	}
 	iterate(300 * time.Millisecond)
-	t.Cleanup(func() { widgetDestroy(win); iterate(50 * time.Millisecond) })
+	t.Cleanup(func() { windowDestroy(win); iterate(50 * time.Millisecond) })
 	return win, iterate
 }
 
