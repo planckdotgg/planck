@@ -1,0 +1,388 @@
+# Input
+
+Elements handle user input through event callbacks attached when the
+element is made: `OnClick`, `OnHover`, `OnPointer`, `OnPointerMove`,
+`OnKey`, `OnKeyUp`, `OnScroll`, `OnFocus`, `OnTouch`, `OnPinch`,
+`OnLongPress` and `ui.Shortcut`.
+
+Handlers run on the main thread between frames, batched and untracked:
+multiple signal writes inside one handler flush together before the next
+frame, and reading signals with `Get` or `Peek` inside a handler does not
+create subscriptions.
+
+A `ui.Element` lasts as long as the element stays in the window. Save it
+in a variable or with `Ref` to reach it from handlers (`Focus`, `Bounds`,
+`Focused`, `FocusWithin`, `Valid`); its methods do nothing once the
+element is removed.
+
+```go
+var cardStyle = s.Of(
+	s.Padding(12),
+	s.Radius(8),
+	s.Hover(s.Background(s.Palette.SurfaceHover)),
+)
+
+ui.Column().Style(cardStyle).Focusable().OnPointer(func(ev ui.PointerEvent) {
+	if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks == 2 {
+		open(item)
+	}
+})
+```
+
+## The pointer
+
+- **`OnClick(func())`** runs on a primary-button release inside the
+  element, on Enter or Space while focused (for non-text elements:
+  Enter as it goes down, Space as it goes up, having held the element
+  pressed), or when activated by assistive technology.
+- **`OnHover(func(in bool))`** runs with `true` when the pointer enters
+  the element and `false` when it leaves. For visual hover changes alone,
+  prefer `s.Hover(…)` in its style, which needs no handler or
+  binding. While the pointer presses an element, the elements it was over
+  as the press began, as the row around a button, hover while it is over
+  them, as in CSS, and no other: dragging over other elements does not
+  light them up.
+- **`OnPointer(func(ui.PointerEvent))`** runs on presses, moves and
+  releases (`PointerPress`, `PointerMove`, `PointerRelease`,
+  `PointerCancel`). Pressing an element captures the pointer until
+  release or cancel. `PointerEvent` carries `X` and `Y` in the element's
+  box, `Window` (`ui.Point`), `Button` (0 primary, 1 secondary, 2 middle;
+  the moves of a press tell the button pressing),
+  `Clicks` (1 single, 2 double, …) and `Mods`. A canceled press
+  (`PointerCancel`, for example when the system or a menu steals the
+  pointer) does not trigger `OnClick`. `Pointer` tells the device
+  (`ui.PointerMouse`, `ui.PointerPen`, `ui.PointerTouch`) and `Pressure`
+  how hard it presses, from 0 to 1: a pen's own pressure, 0.5 for a
+  device that cannot tell, and 0 once released, as the web's
+  `PointerEvent.pressure`. Given to a widget that handles the pointer
+  itself (a slider, a `Draggable`, a base), it runs before the widget's
+  own handler, which still runs, as Base UI merges an app's handlers with
+  its components': a slider given an `OnPointer` still drags. Of two
+  `OnPointer` on one element, the last given runs first.
+- **`OnPointerMove(func(x, y float32))`** runs as the unpressed pointer
+  moves over the element or its children (and again if modifier keys
+  change while resting), with `(x, y)` in the element's box.
+- **`c.Modifiers()`** returns the modifier keys held as of the last input
+  event (`ui.Shift`, `ui.Ctrl`, `ui.Alt`, `ui.Super`, `ui.Cmd`). While an
+  `OnClick` runs, it returns those its click was made with: held as the
+  pointer went down, none for a click by the keyboard or assistive
+  technology, so a click with Shift or Cmd can extend a choice:
+  `if ui.Current().Modifiers()&ui.Shift != 0 { … }`.
+- **`OnPressOutside(func())`** runs as the pointer goes down outside the
+  element, its children and the overlays attached to them (and, for an
+  element of an overlay, the element it is attached to); the press goes
+  on to what is under the pointer. **`OnPressInside(func())`** runs on a
+  press inside, without taking it from what is pressed. Both run once the
+  press went to what is under the pointer: the focus has moved to what it
+  pressed.
+- **`ObserveInput(func(ui.InputEvent))`** sees the keys, text, edit
+  commands and presses that come to the element or to one inside it,
+  before they get there and without taking them, as an ancestor
+  listening in the capture phase: a demo that stops at the first key
+  pressed in it, a panel that hides a hint once one of its fields is
+  typed in.
+
+Elements deliver pointer events to the innermost target under the pointer:
+a button inside a clickable row takes its own clicks. Secondary clicks (or
+Control-click on macOS) open the innermost `ContextMenu` or `PopoverMenu`.
+
+`PassThrough(true)` lets the pointer through an element to what is under it
+while its children take it as they would, as a floating layer of controls
+over a canvas does; `IgnoreInput(true)` lets it through the children too.
+Both also take a function, signal or memo, which they follow, as a layer
+that lets the pointer through while it closes:
+`PassThrough(func() bool { return !open.Get() })`.
+`HitTest(func(x, y float32, r ui.Rect) bool)` makes the element take the
+pointer only where `fn` says, as SVG's `pointer-events: visiblePainted`,
+so that a ring, a pie's slice or a map's region takes presses, hover and
+the cursor only where it paints:
+
+```go
+ring := func(r ui.Rect) *ui.Path {
+	cx, cy := r.X+r.W/2, r.Y+r.H/2
+	return new(ui.Path).Circle(cx, cy, r.W/2).Circle(cx, cy, r.W/2-12).FillRule(ui.EvenOdd)
+}
+ui.Box().Style(s.Width(120), s.Height(120)).
+	Draw(func(p *ui.Painter, r ui.Rect) { p.FillPath(ring(r), accent) }).
+	HitTest(func(x, y float32, r ui.Rect) bool { return ring(r).Contains(x, y) }).
+	OnClick(choose)
+```
+
+```go
+var last ui.Point
+panning := false
+ui.Box().Style(s.Grow(1)).OnPointer(func(ev ui.PointerEvent) {
+	switch ev.Kind {
+	case ui.PointerPress:
+		if ev.Button == 2 {
+			panning, last = true, ui.Point{X: ev.X, Y: ev.Y}
+		}
+	case ui.PointerMove:
+		if panning {
+			pan.Update(func(p ui.Point) ui.Point {
+				return ui.Point{X: p.X + ev.X - last.X, Y: p.Y + ev.Y - last.Y}
+			})
+			last = ui.Point{X: ev.X, Y: ev.Y}
+		}
+	case ui.PointerRelease, ui.PointerCancel:
+		panning = false
+	}
+})
+```
+
+## Keyboard focus
+
+`Focusable()` lets an element take focus on click and puts it in the Tab /
+Shift+Tab order. Moving focus with the keyboard draws the focus ring and
+scrolls enclosing scroll containers just enough to reveal the element.
+
+- `el.Focus()` moves keyboard focus to `el`.
+- `el.Focused()` reports whether `el` currently has focus; `el.FocusWithin()`
+  reports whether `el` or a descendant has focus, and `el.FocusVisible()`
+  whether `el` has it from the keyboard. Read in a binding, a memo or an
+  effect, they track the focus: it runs again as the focus comes or goes.
+  To only style the focus, use the attributes `s.Focused` and `s.FocusVisible`.
+- `el.OnFocus(func(in bool))` runs when `el` gains or loses focus.
+- `el.Disabled(v)` removes the element from focus and input while `v` is
+  true.
+- Pressing Escape while an element has focus blurs it (if nothing handled
+  Escape first, such as an overlay closing).
+- `el.Focus(ui.FocusOptions{PreventScroll: true})` moves the focus without
+  scrolling, as the web's `focus({preventScroll: true})`.
+- `el.AutoFocus()` gives the element the focus once it shows, as HTML's
+  `autofocus`: the first field of a form, the button of a dialog.
+- `el.TabStop(false)` takes the focus from a click or `Focus` while Tab
+  passes over it, as HTML's `tabindex="-1"`.
+- `el.OnFocusLeave(func())` runs as the focus leaves the element and what
+  it holds, overlays attached to them included, or the window loses the
+  keyboard: a combo box closes its list, an inline editor commits.
+- `el.KeepFocus()` leaves the focus where it is while the element, or
+  what is inside it, is pressed: a field's toolbar whose buttons act on
+  its text, the completions of an editor. Only the primary button moves
+  the focus; a press of another leaves it.
+- `c.FocusTakesText()` reports whether the focused element takes typed
+  text (a text field, an editor not read only), the guard of single-key
+  shortcuts.
+
+```go
+var search ui.Element
+ui.TextInput(query).Ref(&search).Placeholder("Search")
+ui.Shortcut(ui.Cmd, ui.KeyK, func() { search.Focus() })
+```
+
+`FocusGroup(o)` makes the focusable elements inside an element one Tab
+stop, as a toolbar's, a radio group's or a tab list's: Tab enters at the
+one focused last (in a radio group or a tab list, the one checked), the
+arrows of `o` (`ui.Horizontal`, `ui.Vertical`, or both) move among them,
+Home and End to the ends. Elements that take the arrows themselves, as a
+text input or a slider, keep them:
+
+```go
+ui.Row().Role(ui.RoleToolbar).Label("Format").FocusGroup(ui.Horizontal).Children(func() {
+	ui.Button("Bold").OnClick(bold)
+	ui.Button("Italic").OnClick(italic)
+})
+```
+
+`FocusBind(sig, value)` ties the focus to a signal, as SwiftUI's
+`@FocusState`: setting the signal to an element's value focuses it (once
+it shows), the zero value takes the focus away, and the signal follows
+the user's focus, the zero value when it is on none of them:
+
+```go
+type field int
+const (
+	none field = iota
+	name
+	email
+)
+focus := ui.NewSignal(name)
+ui.TextInput(nameText).Label("Name").FocusBind(focus, name)
+ui.TextInput(emailText).OnSubmit(func() { focus.Set(none) }).Label("Email").FocusBind(focus, email)
+```
+
+## Shortcuts
+
+`ui.Shortcut(mods, key, fn)` binds a window-wide shortcut for as long as
+the component, `Show` branch, `For` row or overlay that called it stays
+mounted:
+
+```go
+ui.Shortcut(ui.Cmd, ui.KeyS, save)
+```
+
+- `ui.Cmd` is Command on macOS and iOS, and Control elsewhere.
+- `ui.KeyBack` and `ui.KeyForward` match mouse back/forward buttons and
+  browser keys (handled automatically by [`ui.Router`](navigation.md)).
+- Focus comes first: if the focused element or an ancestor handles the key
+  in `OnKey`, the shortcut does not run.
+- Modal overlays (`ui.Dialog`, `ui.AlertDialog`) hold shortcuts registered
+  outside them while open.
+- `ui.ShortcutText(mods, key)` formats a shortcut as the platform's menus
+  do (`⌘K`, `⇧⌘Z` on macOS; `Ctrl+K`, `Ctrl+Shift+Z` elsewhere).
+- `c.ShortcutRepeated()`, in a shortcut's handler, reports whether the key
+  is held down and repeating, for a shortcut that should not repeat.
+
+## Keys on an element
+
+`Element.OnKey(func(ui.KeyEvent) bool)` receives key presses while the
+element or a descendant has focus, bubbling from the focused element up to
+its ancestors. Return `true` to consume the key, or `false` to let it
+bubble to parents, shortcuts and Tab navigation. Given to a widget that
+takes keys itself, as a slider, it runs first, and the keys it returns
+`false` for go on to the widget's own handler: returning `true` keeps a
+key from the widget.
+
+`Element.OnShortcut(mods, key, fn)` runs `fn` for one key with exactly
+those modifiers while the focus is on the element or inside it, unless
+what has the focus takes the key first: a shortcut of a panel or an
+editor rather than the window's (`ui.Shortcut`). It is an `OnKey` taking
+that key.
+
+`Element.OnKeyUp(func(ui.KeyEvent) bool)` receives key releases the same
+way (for example, games tracking held keys).
+
+`c.KeyDown(key)` reports whether a key is held, and `c.KeysDown()` the
+keys held in the order pressed, wherever the focus is; both are
+reactive, so a binding reading them follows the keys. The window knows
+the keys pressed from the first call on, and lets them all go as it loses
+the keyboard.
+
+`ui.KeyEvent` carries:
+
+- `Key` (`ui.Key`): the logical key according to the active keyboard
+  layout (`ui.KeyA`, `ui.KeyEnter`, `ui.KeyLeft`, …).
+- `Physical` (`ui.Key`): the key by its physical position on a US layout
+  (such as WASD regardless of layout), or `ui.KeyUnknown` where
+  unavailable.
+- `Code` (`ui.KeyCode`): USB HID physical key code distinguishing left and
+  right modifiers (`ui.CodeShiftLeft`, `ui.CodeSuperRight`,
+  `ui.CodeNumpad5`, …).
+- `Mods` (`ui.Modifiers`) and `Repeat` (`bool`).
+
+```go
+ui.Box().Style(s.Grow(1)).Focusable().
+	OnKey(func(ev ui.KeyEvent) bool {
+		if ev.Physical == ui.KeyW && !ev.Repeat {
+			moveForward(true)
+			return true
+		}
+		return false
+	}).
+	OnKeyUp(func(ev ui.KeyEvent) bool {
+		if ev.Physical == ui.KeyW {
+			moveForward(false)
+			return true
+		}
+		return false
+	})
+```
+
+## Scrolling and pinching
+
+Scroll containers (`ScrollView`, `List`, `Table`, `Tree`, `GridView`)
+handle wheel and touchpad scrolling automatically; holding Shift turns a
+vertical wheel scroll sideways for scroll containers.
+
+For custom scrollable or zoomable views (such as a chart or terminal):
+
+- `Element.OnScroll(func(ui.ScrollEvent) bool)` runs before enclosing
+  scroll containers. `ScrollEvent` has `X`, `Y`, `DX`, `DY`, `Precise`
+  (true for touchpads, false for mouse wheel notches), `Momentum`, `Mods`,
+  and `Distance() (dx, dy float32)` (scaling non-precise notches by 40
+  DIPs). Return `false` to let enclosing scroll containers scroll.
+- `Element.OnPinch(func(ui.Pinch))` runs on touchpad or two-finger
+  touchscreen pinches (`X`, `Y`, `Scale`, `Rotation`).
+
+```go
+ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).
+	OnPinch(func(pn ui.Pinch) { zoomAt(pn.X, pn.Y, pn.Scale) }).
+	OnScroll(func(ev ui.ScrollEvent) bool {
+		dx, dy := ev.Distance()
+		panBy(dx, dy)
+		return true
+	})
+```
+
+## Touchscreens
+
+On touchscreens (Windows, Linux, browsers, iOS and Android):
+
+- `Element.OnTouch(func(ui.Touch))` receives individual fingers landing on
+  the element or its children, with `ID`, `X`, `Y`, `StartX`, `StartY`,
+  `Phase` (`TouchBegan`, `TouchMoved`, `TouchEnded`, `TouchCanceled`),
+  `Pressure` and contact `Width`/`Height` (where reported).
+- `Element.OnLongPress(func())` runs when a finger holds still on the
+  element.
+- `Element.DragAxis(s.Horizontal | s.Vertical)` lets an `OnPointer`
+  element claim touch drags along one axis without blocking an enclosing
+  scroll container along the other.
+- `Element.PullToRefresh(refreshing, fn)` adds pull-to-refresh to a scroll
+  container, calling `fn` when pulled past the threshold while
+  `refreshing` (`*ui.Signal[bool]`) tracks completion.
+
+## Dropped files
+
+`Element.OnFileDrop(func(files []string))` accepts files dragged from
+Finder, Explorer or a file manager, and `Element.OnFileDragOver(func(over
+bool))` notifies while files hover over the target:
+
+```go
+over := ui.NewSignal(false)
+ui.Column().
+	Style(s.Dynamic(func() s.Attr {
+		if over.Get() {
+			return s.Of(dropStyle, s.BorderWidth(2), s.BorderColor(s.Palette.Accent))
+		}
+		return dropStyle
+	})).
+	OnFileDragOver(over.Set).
+	OnFileDrop(func(files []string) { loadFiles(files) })
+```
+
+`Element.OnFileDragMove(func(at ui.Point))` tells where, in the window,
+the files are as they come over the element and as they move over it, for
+a target that takes them at a place of its own, as a timeline inserting
+clips between others shows where they would go:
+
+```go
+ui.Box().
+	OnFileDragMove(func(at ui.Point) {
+		x, _, _ := timeline.WindowToLocal(at.X, at.Y)
+		insertAt.Set(slotAt(x))
+	}).
+	OnFileDragOver(func(over bool) {
+		if !over {
+			insertAt.Set(-1)
+		}
+	}).
+	OnFileDrop(func(files []string) { insert(files, insertAt.Peek()) })
+```
+
+For dragging Go values or typed `transfer.Data` within or between windows
+and apps, see [Drag and drop](drag-and-drop.md).
+
+## Input methods, clipboard and URLs
+
+`TextInput` and `TextArea` connect to the system's input methods (IME)
+automatically. Custom editors connect with `Element.TextClient` or
+`Element.TextInputClient` (see [Custom widgets](custom-widgets.md#custom-text-editors)).
+
+From `c := ui.Current()`:
+
+- `c.WriteClipboard(text)` writes text to the clipboard.
+- `c.Clipboard()` returns a `ui.Clipboard` with `Text()`, `SetText(s)`,
+  `Formats()`, `Data(formats...)` and `SetData(data)` for multi-format
+  transfers.
+- `c.OpenURL(url)` opens a URL in the system browser.
+- `c.OpenURLThen(url, func(err error))` and
+  `c.WriteClipboardThen(text, func(err error))` do the same and tell what
+  came of it on the main thread: an error when no app opened the URL, or
+  the text did not reach the clipboard (as a browser refuses a write the
+  user did not act for).
+
+```go
+ui.Button("Copy").OnClick(func() {
+	ui.Current().WriteClipboardThen(link, func(err error) { copied.Set(err == nil) })
+})
+```

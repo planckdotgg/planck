@@ -1,0 +1,244 @@
+# Diff viewer
+
+<!-- preview diff-viewer 340 -->
+
+`editor.DiffView` shows the changes between two texts side by side or unified,
+with inline word diffs, collapsed unchanged lines, and optional live editing
+of the new side. Each side is a [code editor](code-editor.md) with syntax
+highlighting, selections, and commands, laying out and painting only the lines
+in view.
+
+```go
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+)
+
+lang := editor.LanguageFor("main.go")
+before, after := editor.NewBuffer(original), editor.NewBuffer(edited)
+before.SetLanguage(lang)
+after.SetLanguage(lang)
+diff := &editor.DiffState{Old: before, New: after, Editable: true}
+
+// In the view:
+editor.DiffView(diff).Style(s.Grow(1), s.Width(s.Fill))
+```
+
+A `DiffState` holds the two buffers, options, expanded ranges, and scroll
+position. Zero option fields use the defaults. When you modify fields on
+`DiffState` after `DiffView` is mounted, call `diff.Refresh()` (switching
+`Layout` between `DiffSplit` and `DiffUnified` requires remounting `DiffView`,
+for example inside `ui.Dynamic`).
+
+The viewer follows edits in either buffer automatically. Bindings that read
+`diff.Hunks()`, `diff.Stats()`, or `diff.Comparing()` follow changes
+reactively.
+
+Texts totaling more than 10,000 lines or 1 MB are diffed off the main thread
+so opening large files never stalls the UI: `Comparing()` reports true until
+the diff finishes, while edits to `New` keep working.
+
+An empty non-editable side shows no lines (as `git diff` counts them), and
+lines are compared with their final newlines, marking a missing final newline
+with `"No newline at end of file"`. An `Editable` diff keeps the trailing
+empty line after the final newline so typing can append lines.
+
+## Layout
+
+- `Layout`: `editor.DiffSplit` (old left, new right, scrolling together) or
+  `editor.DiffUnified` (deleted lines inline above their change).
+- `SplitPercent`: percentage of width for the old side in split layout (50%
+  when 0). Users can drag the divider or move it with arrow keys while
+  focused; save `diff.SplitPercent` to persist their preference.
+- `Inline`: `editor.DiffInlineWordAlt` (default, joins words 1 char apart),
+  `DiffInlineWord`, `DiffInlineWordLine`, `DiffInlineChar`, or
+  `DiffInlineNone`.
+- `Indicators`: `editor.DiffBars` (default), `DiffClassic` (`+` / `-`), or
+  `DiffNoIndicators`. `NoBackground` hides changed-line tints;
+  `NoLineNumbers` hides line numbers.
+- `ContextLines`: unchanged lines kept around changes (3 when 0; negative for
+  none). Collapsed runs show separators expanding `ExpansionLines` (100 when
+  0) per click, or all with Shift. `ExpandUnchanged`, `ExpandAll()`, and
+  `CollapseAll()` control collapsing.
+- `Wrap` wraps long lines while keeping paired rows aligned; `FitContent`
+  sizes the viewer to all its lines for embedding inside a scroll view.
+- `ScrollPastEnd`, `KeepScrollbars`, `NoScrollbars`, `Font`, `LineHeight`,
+  `TabSize`, `Theme`, `Bindings`, and `MultiCursorModifier` match
+  [Code editor](code-editor.md#options).
+
+## Editing and review
+
+With `Editable: true`, the new side edits like a code editor while the diff
+updates on every keystroke. Cmd+F8 / Shift+Cmd+F8 (Alt+F5 / Shift+Alt+F5 off
+macOS) jump between changes, as does `GoToHunk`.
+
+- `HunkActions: true` shows Revert and Keep buttons on the hovered or active
+  hunk (`Revert(i)` restores old lines in `New`; `Accept(i)` copies new lines
+  into `Old`).
+- `LineSelection: true` lets clicking, Shift-clicking, or dragging line
+  numbers select a `DiffLineRange`, reported by `OnLineSelection` and
+  readable/settable via `SelectedLines`, `SetSelectedLines`, and
+  `DraggingLines`.
+- `OnGutterButton` shows a `+` button on the hovered line's gutter and calls
+  the callback with its `DiffLineRange`.
+- `Annotations` and `RenderAnnotation` reserve room under lines for review
+  comments or inline widgets:
+
+```go
+diff.HunkActions = true
+diff.OnGutterButton = func(r editor.DiffLineRange) {
+	comments = append(comments, comment{side: r.Side, line: r.End})
+	diff.Annotations = append(diff.Annotations, editor.DiffAnnotation{
+		Side: r.Side, Line: r.End, Height: 72, Key: len(comments) - 1,
+	})
+	diff.Refresh()
+}
+diff.RenderAnnotation = func(a editor.DiffAnnotation) {
+	commentView(comments[a.Key.(int)])
+}
+```
+
+`ActiveSide`, `Cursor`, `CursorPos`, `CurrentHunk`, `Run`, `Find`,
+`FindQuery`, `SetFindQuery`, and `Focus` control the active side from toolbars
+or menus:
+
+```go
+ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+	ui.Button("Find").OnClick(func() { diff.Run(editor.Find) })
+	ui.Text(func() string {
+		n := len(diff.Hunks())
+		i, _ := diff.CurrentHunk()
+		if i < 0 {
+			return fmt.Sprintf("%d changes", n)
+		}
+		return fmt.Sprintf("%d of %d", i+1, n)
+	})
+	ui.Button("Next change").OnClick(func() {
+		i, _ := diff.CurrentHunk()
+		diff.GoToHunk(i + 1)
+		diff.Focus()
+	})
+	ui.Button("Revert change").OnClick(func() {
+		if i, inside := diff.CurrentHunk(); inside {
+			diff.Revert(i)
+		}
+	})
+})
+```
+
+### Minimap with `OnView`
+
+`ScrollY`, `SetScrollY`, `ViewportHeight`, and `LineTop(side, line)` report
+and control the scroll geometry, and `OnView` runs whenever the diff scrolls,
+resizes, or changes height so a custom minimap repaints only when needed:
+
+```go
+var scale float64
+var mini ui.Element
+
+diff.OnView = func() { mini.Repaint() }
+
+ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+	editor.DiffView(diff).Style(s.Grow(1), s.Height(s.Fill))
+	mini = ui.Box().Style(s.Width(18), s.Height(s.Fill)).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			scale = float64(r.H) / max(diff.LineTop(editor.DiffNew, diff.New.LineCount()), 1)
+			at := func(y float64) float32 { return r.Y + float32(y*scale) }
+			for _, h := range diff.Hunks() {
+				top := at(min(diff.LineTop(editor.DiffOld, h.OldStart), diff.LineTop(editor.DiffNew, h.NewStart)))
+				bottom := at(max(diff.LineTop(editor.DiffOld, h.OldEnd), diff.LineTop(editor.DiffNew, h.NewEnd)))
+				p.Fill(ui.Rect{X: r.X, Y: top, W: r.W, H: max(bottom-top, 2)}, changeColor, 0)
+			}
+			view := ui.Rect{X: r.X, Y: at(diff.ScrollY()), W: r.W, H: float32(diff.ViewportHeight() * scale)}
+			p.Border(view, p.Theme().Border, 1, 0)
+		}).
+		OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress || ev.Kind == ui.PointerMove && ev.Button == 0 {
+				diff.SetScrollY(float64(ev.Y)/max(scale, 1e-9) - diff.ViewportHeight()/2)
+			}
+		})
+})
+```
+
+## Styling
+
+`Theme` colors the diff as in [Code editor](code-editor.md#themes), tinting
+changed lines from `Added`, `Deleted`, and `Modified`.
+
+`RenderSeparator`, `RenderHunkActions`, and `RenderGutterButton` replace
+`editor.DefaultSeparator`, `editor.DefaultHunkActions`, and
+`editor.DefaultGutterButton` (and `RenderFindBar` / `RenderGoToLine` customize
+the sides' bars):
+
+```go
+diff.RenderSeparator = func(sep ui.Element, info *editor.DiffSeparator) {
+	sep.Style(s.Padding(4)).Children(func() {
+		if info.Lines == 0 { // a patch hunk header
+			ui.Text(info.Header).Style(s.Font("monospace"))
+			return
+		}
+		ui.Button(fmt.Sprintf("Show %d hidden lines", info.Lines)).OnClick(info.ExpandAll)
+	})
+}
+
+diff.RenderHunkActions = func(bar ui.Element, a *editor.DiffHunkActions) {
+	bar.Style(s.Direction(s.Horizontal), s.Gap(4)).Children(func() {
+		ui.Button("Reject").OnClick(a.Revert)
+		ui.PrimaryButton("Accept").OnClick(a.Keep)
+	})
+}
+```
+
+- `DiffSeparator`: `Lines`, `Step`, `First`, `Last`, `Header`, `ExpandUp()`,
+  `ExpandDown()`, `ExpandAll()`, `Font()`, `Theme()`.
+- `DiffHunkActions`: `Index`, `Hunk`, `Revert()`, `Keep()`.
+
+## Patches
+
+`editor.ParsePatch` parses unified diffs (`git diff`, `diff -u`), including
+renames, modes, and new/deleted files; `FilePatch.Apply` applies a patch to a
+file's text. `SetPatch` displays a patch's hunks without full files, and
+`SetPatchFiles(f, old, new)` displays full files aligned to the patch's exact
+hunks (returning an error if binary or mismatched):
+
+```go
+files, err := editor.ParsePatch(output)
+if err != nil {
+	return err
+}
+for _, f := range files {
+	d := &editor.DiffState{}
+	if err := d.SetPatchFiles(f, oldText, newText); err != nil {
+		d.SetPatch(f)
+	}
+	diffs = append(diffs, d)
+}
+```
+
+`FilePatch.Format`, `editor.FormatPatch`, and
+`editor.DiffPatch(oldName, newName, old, new)` write unified patches back out:
+
+```go
+p := editor.DiffPatch("notes.md", "notes.md", before, after)
+if err := os.WriteFile("notes.patch", []byte(p.Format()), 0o644); err != nil {
+	return err
+}
+```
+
+## Accessibility
+
+Assistive technology sees each side as a text field (`"Old text"` and
+`"New text"`), the split divider as a `RoleSplitter` (`"Divider"`), and every
+visible line as its own accessible node described by its line number: added
+lines have `ui.RoleInsertion`, deleted lines `ui.RoleDeletion`, and unchanged
+lines `ui.RoleText`. Separators and hunk action buttons are labeled in the
+window's language:
+
+```go
+for _, a := range tt.Access().Nodes {
+	if a.Role == ui.RoleInsertion {
+		fmt.Println("added:", a.Description, a.Label)
+	}
+}
+```
