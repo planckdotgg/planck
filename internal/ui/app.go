@@ -8,10 +8,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"runtime"
 	"sync"
-	"time"
 
+	"github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/planckdotgg/planck/internal/ui/theme"
 )
@@ -26,13 +27,14 @@ const (
 )
 
 // App is the client UI. Build it with NewApp and mount Content in a
-// window. Its view runs on the main thread; Notify and the backend's
-// change callback may run on any goroutine.
+// window. Its views are made once; what they show follows the backend
+// through rev, which Notify and the app's own handlers move on. Notify and
+// the backend's change callback may run on any goroutine.
 type App struct {
 	backend    Backend
 	theme      *mui.Theme
 	goos       string
-	streamView func(c *mui.Context)
+	streamView func()
 	window     WindowHook
 	cursor     CursorHook
 	sysKeys    SystemKeysHook
@@ -43,40 +45,44 @@ type App struct {
 	// view whose video shows under the UI's layer.
 	videoTheme *mui.Theme
 
-	// Main-thread state, read and written only by the view.
-	screen       Screen
-	quickConnect string
-	// pin is what the pairing panel's cells hold, and fpMatch whether the
-	// user ticked that the fingerprints match; pairFailed whether the last
-	// frame saw the request failed, whose code the cells then cleared.
-	pin        string
+	// rev moves on as the backend or the app's own state changes: every
+	// binding that reads either reads it first. bump moves it on.
+	rev                                          *mui.Signal[uint64]
+	telM                                         *mui.Memo[Telemetry]
+	hostsM                                       *mui.Memo[[]HostInfo]
+	pairM                                        *mui.Memo[PairState]
+	hostingM                                     *mui.Memo[HostingState]
+	settingsM                                    *mui.Memo[Settings]
+	quickConnect, pin, renameText, hostNameDraft *mui.Signal[string]
+
+	// Main-thread state, written only by handlers, which bump rev.
+	screen Screen
+	// fpMatch is whether the user ticked that the fingerprints match;
+	// pairFailed whether the request was seen failed, whose code the
+	// cells then cleared.
 	fpMatch    bool
 	pairFailed bool
 	streaming  bool
-	// ovl is the stream overlay; frameNow is the time of the frame being
-	// built, for the overlay's key handlers.
-	ovl      overlay
-	frameNow time.Time
-	// ovlLive is set once the overlay began for the live stream, in the
-	// view that draws it.
+	// ovl is the stream overlay.
+	ovl overlay
+	// ovlLive is set once the overlay began for the live stream.
 	ovlLive bool
 	// streamFull is set while the window is full screen because the
 	// stream's controls made it so, which the stream's end undoes;
 	// streamFullSeen once the window was seen full screen since.
 	streamFull, streamFullSeen bool
 	// renaming is the HostID whose card shows the rename body; renameOpen
-	// selects its text on the frame it opens.
+	// selects its text as it opens.
 	renaming   string
-	renameText string
 	renameOpen bool
 	renameErr  string
 	// removing is the HostID whose card asks to confirm its removal.
 	removing   string
 	removeErr  string
 	focusQuick bool
-	// hostNameDraft is the Host name field while it has the focus; it is
-	// saved on Enter or when the focus leaves.
-	hostNameDraft   string
+	// hostNameFocused is whether the Host name field has the focus, while
+	// hostNameDraft follows it; it is saved on Enter or when the focus
+	// leaves.
 	hostNameFocused bool
 	machineName     string
 	// ovScope is whose stream format Settings edits; drafts are its
@@ -90,13 +96,11 @@ type App struct {
 	// stats keeps the Statistics page's charts, a sample a second.
 	stats statsHistory
 
-	mu           sync.Mutex
-	services     mui.Services
-	haveServices bool
-	// streamServices are the stream window's, while it is open.
-	streamServices     mui.Services
-	haveStreamServices bool
-	connecting         string
+	mu sync.Mutex
+	// ctx is the launcher's context, to post changes to from other
+	// goroutines; nil before its view is made.
+	ctx        *mui.Context
+	connecting string
 	// connectTarget is what the connect under way dials, and connectGen
 	// counts connects, so that one replaced by another drops its result.
 	connectTarget string
@@ -109,9 +113,6 @@ type App struct {
 	settingsErr string
 	hostingBusy bool
 	pairBusy    bool
-	// toPairing opens Hosts on the pairing request Connect asked for.
-	toPairing bool
-	toHosts   bool
 	// overlayShown is whether the overlay draws over the stream: the
 	// button, its tab, the menu, the metrics window or the toast; and
 	// overlayRest its shapes while only the button rests. onOverlay hears
@@ -131,9 +132,53 @@ type App struct {
 func NewApp(backend Backend) *App {
 	a := &App{backend: backend, theme: theme.Planck(), goos: runtime.GOOS}
 	a.machineName, _ = os.Hostname()
+	a.rev = mui.NewSignal[uint64](0)
+	a.telM = memoOf(a, backend.Telemetry)
+	a.hostsM = memoOf(a, backend.Hosts)
+	a.pairM = memoOf(a, backend.Pairing)
+	a.hostingM = memoOf(a, backend.Hosting)
+	a.settingsM = memoOf(a, backend.Settings)
+	a.quickConnect = mui.NewSignal("")
+	a.pin = mui.NewSignal("")
+	a.renameText = mui.NewSignal("")
+	a.hostNameDraft = mui.NewSignal("")
+	a.initSettingsState()
 	backend.Subscribe(a.Notify)
 	return a
 }
+
+// memoOf follows read, a getter of the backend, as rev moves on: a
+// binding reading it runs again only when what it returns changed.
+func memoOf[T any](a *App, read func() T) *mui.Memo[T] {
+	return mui.NewMemoFunc(func() T {
+		a.rev.Get()
+		return read()
+	}, func(x, y T) bool { return reflect.DeepEqual(x, y) })
+}
+
+// bump tells the bindings that read the app's or the backend's state to
+// read it again. Main thread, in a handler or a Watch's apply.
+func (a *App) bump() { a.rev.Set(a.rev.Peek() + 1) }
+
+// tracks has the binding running it follow rev.
+func (a *App) tracks() { a.rev.Get() }
+
+func (a *App) tel() Telemetry        { return a.telM.Get() }
+func (a *App) hosts() []HostInfo     { return a.hostsM.Get() }
+func (a *App) pairState() PairState  { return a.pairM.Get() }
+func (a *App) hosting() HostingState { return a.hostingM.Get() }
+func (a *App) settings() Settings    { return a.settingsM.Get() }
+
+// locked returns what fn reads of the state other goroutines change,
+// under a.mu, following rev.
+func locked[T any](a *App, fn func() T) T {
+	a.rev.Get()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return fn()
+}
+
+func (a *App) connectingName() string { return locked(a, func() string { return a.connecting }) }
 
 // Content is the window content to give mygo.WindowOptions.Content.
 func (a *App) Content() *mui.Content { return mui.View(a.View) }
@@ -147,36 +192,47 @@ func (a *App) StreamContent() *mui.Content { return mui.View(a.StreamView) }
 // the main thread before the first frame.
 func (a *App) SetStreamWindow(h StreamWindowHook) { a.streamWin = h }
 
-// SetStreamView sets what draws the video under the overlay, such as an
+// SetStreamView sets what makes the video under the overlay, such as an
 // element a GPU surface presents into. Without one the stream view shows
 // the letterbox well. With one, a live stream paints no background at
 // all, so that a surface beneath the window's UI layer shows through.
-func (a *App) SetStreamView(build func(c *mui.Context)) {
+func (a *App) SetStreamView(build func()) {
 	a.streamView = build
 	t := *a.theme
-	t.Background = mui.Color{}
+	t.Background = style.Transparent
 	a.videoTheme = &t
 }
 
-// Notify asks for a redraw. Safe from any goroutine.
+// Notify tells the views the backend changed. Safe from any goroutine.
 func (a *App) Notify() {
 	a.mu.Lock()
-	s, ok := a.services, a.haveServices
-	ss, sok := a.streamServices, a.haveStreamServices
+	c := a.ctx
 	a.mu.Unlock()
-	if ok {
-		s.Invalidate()
+	if c != nil {
+		c.Post(a.bump)
 	}
-	if sok {
-		ss.Invalidate()
+}
+
+// post runs fn on the main thread as a handler, and bumps rev after it.
+// Safe from any goroutine; without a window yet fn runs at once.
+func (a *App) post(fn func()) {
+	a.mu.Lock()
+	c := a.ctx
+	a.mu.Unlock()
+	if c == nil {
+		fn()
+		return
 	}
+	c.Post(func() {
+		fn()
+		a.bump()
+	})
 }
 
 // StreamWindowClosed tells the app the user closed the stream's window:
 // the stream, or the connect under way, ends. Call it on the main thread.
 func (a *App) StreamWindowClosed() {
 	a.mu.Lock()
-	a.haveStreamServices = false
 	if a.connecting != "" {
 		a.abandoned = true
 	}
@@ -185,6 +241,7 @@ func (a *App) StreamWindowClosed() {
 	if a.backend.Telemetry().Connected {
 		a.disconnect()
 	}
+	a.bump()
 }
 
 // SetWindow gives the stream overlay the window, for its Fullscreen
@@ -202,92 +259,142 @@ func (a *App) SetSystemKeys(h SystemKeysHook) { a.sysKeys = h }
 // OnOverlayChange registers fn to hear each time what the overlay draws
 // over the stream changes, so that a video path the window's UI cannot
 // draw over makes way for it, or draws the resting button itself. fn runs
-// on the main thread inside a frame and must not block.
+// on the main thread and must not block.
 func (a *App) OnOverlayChange(fn func(OverlayState)) {
 	a.mu.Lock()
 	a.onOverlay = fn
 	a.mu.Unlock()
 }
 
+// setScreen shows a rail destination. Handlers only.
+func (a *App) setScreen(s Screen) {
+	if a.screen == ScreenSettings && s != ScreenSettings {
+		// Ports left open elsewhere are tested again when Settings returns.
+		a.set.portsShownAt = 0
+	}
+	a.screen = s
+	a.bump()
+}
+
 // openHostSettings shows Settings with a host's own stream format.
 func (a *App) openHostSettings(h HostInfo) {
 	a.ovScope = overrideScope{hostID: h.ID, name: h.Name}
 	a.drafts.err = ""
-	a.screen, a.set.cat, a.set.query = ScreenSettings, catVideo, ""
+	a.set.cat = catVideo
+	a.set.query.Set("")
+	a.setScreen(ScreenSettings)
 }
 
-// View builds one frame of the client. Without SetStreamWindow a stream
-// takes its place; with it the stream shows in StreamView, and View keeps
-// the launcher.
-func (a *App) View(c *mui.Context) {
-	tel, connecting := a.frame(c, false)
-	if a.streamWin == nil && (tel.Connected || connecting != "") {
-		a.streamScreen(c, tel, connecting)
-		return
-	}
-	mui.Row(c).Fill().Background(theme.RoleGround).Children(func() {
-		a.rail(c)
-		if a.screen == ScreenSettings {
-			a.settingsScreen(c)
-			a.calibrationModal(c)
+// inStream reports whether a stream, or the connect to one, has the
+// window that shows it.
+func (a *App) inStream() bool {
+	return a.tel().Connected || a.connectingName() != ""
+}
+
+// View makes the launcher. Without SetStreamWindow a stream takes its
+// place; with it the stream shows in StreamView, and View keeps the
+// launcher.
+func (a *App) View() {
+	c := mui.Current()
+	a.mu.Lock()
+	a.ctx = c
+	a.mu.Unlock()
+	mui.OnCleanup(func() {
+		a.mu.Lock()
+		if a.ctx == c {
+			a.ctx = nil
+		}
+		a.mu.Unlock()
+	})
+	a.follow(c, false)
+	mui.DynamicOn(func() bool { return a.streamWin == nil && a.inStream() }, func(stream bool) {
+		if stream {
+			a.streamScreen(false)
 			return
 		}
-		// Ports left open elsewhere are tested again when Settings returns.
-		a.set.portsShownAt = 0
-		mui.Scroll(c).Grow(1).FillHeight().Children(func() {
-			mui.Column(c).FillWidth().Padding(pagePadTop, theme.Space7).Children(func() {
-				switch a.screen {
-				case ScreenHosts:
-					a.hostsScreen(c)
-				case ScreenStatistics:
-					a.statisticsScreen(c)
-				}
-			})
-		})
-		a.calibrationModal(c)
+		a.launcher()
 	})
 }
 
-// StreamView builds one frame of the stream's own window (SetStreamWindow):
-// the connect under way, or the stream and its overlay. Switching hosts
-// shows the connect, and a window closing after its stream shows the
-// empty well.
-func (a *App) StreamView(c *mui.Context) {
-	tel, connecting := a.frame(c, true)
-	if connecting != "" && tel.Connected {
-		tel = Telemetry{}
-		a.noteOverlay(true, nil)
-		c.SetTheme(a.theme)
-	}
-	a.streamScreen(c, tel, connecting)
+// launcher is the rail and the screen it shows.
+func (a *App) launcher() {
+	mui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(theme.RoleGround)).Children(func() {
+		a.rail()
+		mui.DynamicOn(func() Screen { a.tracks(); return a.screen }, func(s Screen) {
+			if s == ScreenSettings {
+				a.settingsScreen()
+				return
+			}
+			mui.ScrollView().Style(style.Grow(1), style.Height(style.Fill)).Children(func() {
+				mui.Column().Style(style.Width(style.Fill), style.Padding(pagePadTop, theme.Space7)).Children(func() {
+					switch s {
+					case ScreenHosts:
+						a.hostsScreen()
+					case ScreenStatistics:
+						a.statisticsScreen()
+					}
+				})
+			})
+		})
+		a.calibrationModal()
+	})
 }
 
-// frame takes the backend's state for a frame of either window, and moves
-// the app along the stream's start and end. stream says the frame is the
-// stream window's.
-func (a *App) frame(c *mui.Context, stream bool) (Telemetry, string) {
-	c.SetTheme(a.theme)
-	// A stream window that is closing takes no more redraws.
-	live := stream && (a.streamWin == nil || a.streamWin.StreamWindowOpen())
+// StreamView makes the stream's own window (SetStreamWindow): the connect
+// under way, or the stream and its overlay. Switching hosts shows the
+// connect, and a window closing after its stream shows the empty well.
+func (a *App) StreamView() {
+	c := mui.Current()
+	a.follow(c, true)
+	a.streamScreen(true)
+}
+
+// follow has a window's theme and the app's stream state follow the
+// backend: stream says the window is the stream's own.
+func (a *App) follow(c *mui.Context, stream bool) {
+	mui.Watch(func() bool { return a.videoShown(stream) }, func(video, _ bool) {
+		if video {
+			c.SetTheme(a.videoTheme)
+		} else {
+			c.SetTheme(a.theme)
+		}
+	})
+	mui.Watch(func() uint64 { return a.rev.Get() }, func(uint64, uint64) { a.step(c, stream) })
+}
+
+// videoShown reports whether the window shows a live stream through a
+// stream view, which then paints no background.
+func (a *App) videoShown(stream bool) bool {
+	if a.streamView == nil {
+		return false
+	}
+	tel, connecting := a.tel(), a.connectingName()
+	if stream {
+		return tel.Connected && connecting == ""
+	}
+	return a.streamWin == nil && tel.Connected
+}
+
+// step moves the app along the stream's start and end as the backend
+// changes. stream says the window is the stream's own; it runs in a
+// Watch's apply, so it may write.
+func (a *App) step(c *mui.Context, stream bool) {
+	split := a.streamWin != nil
+	if stream {
+		// The stream's window starts the overlay it draws.
+		if tel := a.backend.Telemetry(); tel.Connected && !a.ovlLive {
+			a.beginOverlay(c)
+		}
+		return
+	}
 	a.mu.Lock()
-	if live {
-		a.streamServices, a.haveStreamServices = c.Services(), true
-	} else if !stream && !a.haveServices {
-		a.services, a.haveServices = c.Services(), true
-	}
-	if a.toPairing {
-		a.toPairing = false
-		a.screen, a.pin, a.fpMatch = ScreenHosts, "", false
-	}
-	toHosts := a.toHosts
-	a.toHosts = false
 	connecting, pairBusy := a.connecting, a.pairBusy
 	a.mu.Unlock()
-	a.frameNow = c.Now()
-	a.sampleStats(a.frameNow)
+	now := c.Now()
+	a.sampleStats(now)
 
 	tel := a.backend.Telemetry()
-	split := a.streamWin != nil
+	toHosts := false
 	// A stream, even one started from another page, ends on Hosts.
 	if a.streaming && !tel.Connected {
 		toHosts = true
@@ -311,30 +418,34 @@ func (a *App) frame(c *mui.Context, stream bool) (Telemetry, string) {
 			a.streamWin.OpenStreamWindow(tel.HostName)
 		}
 	}
-	draws := stream || !split
-	if draws && tel.Connected && !a.ovlLive {
-		w, h := c.Size()
-		a.ovl.begin(a.backend.OverlayLayout(), c.Now(), w, h)
-		a.streamFull, a.streamFullSeen = false, false
-		a.ovlLive = true
+	if !split && tel.Connected && !a.ovlLive {
+		a.beginOverlay(c)
 	}
 	if tel.Connected {
 		a.watchStreamFullscreen()
 	}
+	changed := a.streaming != tel.Connected
 	a.streaming = tel.Connected
 	if toHosts {
-		a.screen, a.pin, a.fpMatch = ScreenHosts, "", false
+		a.screen, a.fpMatch = ScreenHosts, false
+		a.pin.Set("")
 	}
 	if split && !tel.Connected && connecting == "" && !pairBusy && a.streamWin.StreamWindowOpen() {
-		a.mu.Lock()
-		a.haveStreamServices = false
-		a.mu.Unlock()
 		a.streamWin.CloseStreamWindow()
 	}
-	if draws && tel.Connected && a.streamView != nil {
-		c.SetTheme(a.videoTheme)
+	if changed || toHosts {
+		a.bump()
 	}
-	return tel, connecting
+}
+
+// beginOverlay starts the overlay for the live stream, in the window c
+// that draws it.
+func (a *App) beginOverlay(c *mui.Context) {
+	sz := c.Size().Peek()
+	a.ovl.begin(a.backend.OverlayLayout(), c.Now(), sz.Width, sz.Height)
+	a.streamFull, a.streamFullSeen = false, false
+	a.ovlLive = true
+	a.bump()
 }
 
 // connect starts Backend.Connect off the main thread, opening the
@@ -363,6 +474,7 @@ func (a *App) startConnect(target, name string, window bool) {
 	if a.streamWin != nil && window {
 		a.streamWin.OpenStreamWindow(name)
 	}
+	a.bump()
 	go func() {
 		err := a.backend.Connect(ctx, target)
 		a.mu.Lock()
@@ -373,10 +485,8 @@ func (a *App) startConnect(target, name string, window bool) {
 		}
 		abandoned := a.abandoned && err == nil
 		a.connecting, a.connectTarget, a.cancel, a.abandoned = "", "", nil, false
-		switch {
-		case errors.Is(err, ErrPairingRequired):
-			a.toPairing = true
-		case err != nil && !errors.Is(err, context.Canceled):
+		toPairing := errors.Is(err, ErrPairingRequired)
+		if err != nil && !toPairing && !errors.Is(err, context.Canceled) {
 			a.connectErr = err.Error()
 		}
 		a.mu.Unlock()
@@ -384,7 +494,13 @@ func (a *App) startConnect(target, name string, window bool) {
 		if abandoned {
 			a.backend.Disconnect()
 		}
-		a.Notify()
+		a.post(func() {
+			if toPairing {
+				// Hosts, on the pairing request Connect asked for.
+				a.screen, a.fpMatch = ScreenHosts, false
+				a.pin.Set("")
+			}
+		})
 	}()
 }
 
@@ -415,6 +531,7 @@ func (a *App) setStreamFullscreen(on bool) {
 	}
 	a.window.SetFullscreen(on)
 	a.streamFull, a.streamFullSeen = on, false
+	a.bump()
 }
 
 // watchStreamFullscreen forgets full screen the stream turned on once the
@@ -445,6 +562,7 @@ func (a *App) leaveStreamFullscreen() {
 func (a *App) disconnect() {
 	a.ovl.menuOpen = false
 	a.backend.Disconnect()
+	a.bump()
 }
 
 func (a *App) setHosting(on bool) {
@@ -455,6 +573,7 @@ func (a *App) setHosting(on bool) {
 	}
 	a.hostingBusy = true
 	a.mu.Unlock()
+	a.bump()
 	go func() {
 		// The backend reports failures through Hosting().Err.
 		_ = a.backend.SetHosting(context.Background(), on)
@@ -475,18 +594,25 @@ func (a *App) pairing(step func(ctx context.Context) error) {
 	}
 	a.pairBusy = true
 	a.mu.Unlock()
+	a.bump()
 	go func() {
 		err := step(context.Background())
 		paired := a.backend.Pairing().Status == PairPaired
 		a.mu.Lock()
 		a.pairBusy = false
-		if err != nil && paired {
+		toHosts := err != nil && paired
+		if toHosts {
 			// Paired, so the host's PIN has changed: the error belongs on
 			// Hosts, where connecting again needs none.
-			a.toHosts, a.connectErr = true, err.Error()
+			a.connectErr = err.Error()
 		}
 		a.mu.Unlock()
-		a.Notify()
+		a.post(func() {
+			if toHosts {
+				a.screen, a.fpMatch = ScreenHosts, false
+				a.pin.Set("")
+			}
+		})
 	}()
 }
 
@@ -508,7 +634,7 @@ func (a *App) ToggleMic() {
 }
 
 // saveSettings stores s if the controls changed it, keeping the error to
-// show at the top of Settings.
+// show at the top of Settings. Handlers only.
 func (a *App) saveSettings(before, s Settings) {
 	if s == before {
 		return
@@ -520,4 +646,14 @@ func (a *App) saveSettings(before, s Settings) {
 	a.mu.Lock()
 	a.settingsErr = msg
 	a.mu.Unlock()
+	a.bump()
+}
+
+// updateSettings changes the backend's settings with fn and saves them.
+// Handlers only.
+func (a *App) updateSettings(fn func(s *Settings)) {
+	before := a.backend.Settings()
+	s := before
+	fn(&s)
+	a.saveSettings(before, s)
 }

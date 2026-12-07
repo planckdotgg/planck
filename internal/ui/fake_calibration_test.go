@@ -18,7 +18,7 @@ type fakeCalibration struct {
 }
 
 func (f *fakeBackend) StartCalibration(hostID string) error {
-	defer f.lock()()
+	defer f.mut()()
 	if f.cal.startErr != nil {
 		return f.cal.startErr
 	}
@@ -28,7 +28,7 @@ func (f *fakeBackend) StartCalibration(hostID string) error {
 }
 
 func (f *fakeBackend) CancelCalibration() {
-	defer f.lock()()
+	defer f.mut()()
 	f.cal.cancels = append(f.cal.cancels, f.cal.state.HostID)
 	f.cal.state.Running, f.cal.state.Cancelled = false, true
 }
@@ -36,7 +36,7 @@ func (f *fakeBackend) CancelCalibration() {
 func (f *fakeBackend) Calibration() CalibrationState { defer f.lock()(); return f.cal.state }
 
 func (f *fakeBackend) ApplyCalibration(hostID string) error {
-	defer f.lock()()
+	defer f.mut()()
 	if r := f.cal.state.Result; r == nil || f.cal.state.HostID != hostID {
 		return ErrNoCalibration
 	}
@@ -45,7 +45,7 @@ func (f *fakeBackend) ApplyCalibration(hostID string) error {
 }
 
 func (f *fakeBackend) ResetCalibration(hostID string, routes ...discovery.PathKind) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.cal.resets = append(f.cal.resets, routes)
 	if len(routes) == 0 || f.cal.status == nil {
 		delete(f.cal.status, hostID)

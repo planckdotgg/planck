@@ -88,17 +88,30 @@ func newFake() *fakeBackend {
 
 func (f *fakeBackend) lock() func() { f.mu.Lock(); return f.mu.Unlock }
 
+// mut locks the fake for a change, and tells the app of it once unlocked,
+// as the real backend tells its subscriber of every change.
+func (f *fakeBackend) mut() func() {
+	f.mu.Lock()
+	return func() {
+		fn := f.onChange
+		f.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
 func (f *fakeBackend) Subscribe(fn func()) { defer f.lock()(); f.onChange = fn }
 func (f *fakeBackend) Hosts() []HostInfo {
 	defer f.lock()()
 	return append([]HostInfo(nil), f.hosts...)
 }
-func (f *fakeBackend) RefreshHosts()        { defer f.lock()(); f.refreshes++ }
-func (f *fakeBackend) Disconnect()          { defer f.lock()(); f.disconnects++; f.tel = Telemetry{} }
+func (f *fakeBackend) RefreshHosts()        { defer f.mut()(); f.refreshes++ }
+func (f *fakeBackend) Disconnect()          { defer f.mut()(); f.disconnects++; f.tel = Telemetry{} }
 func (f *fakeBackend) Telemetry() Telemetry { defer f.lock()(); return f.tel }
-func (f *fakeBackend) RequestKeyframe()     { defer f.lock()(); f.keyframes++ }
+func (f *fakeBackend) RequestKeyframe()     { defer f.mut()(); f.keyframes++ }
 func (f *fakeBackend) SetMicMuted(muted bool) error {
-	defer f.lock()()
+	defer f.mut()()
 	if !muted && f.tel.MicDevice == "" {
 		return errors.New(f.tel.MicHint)
 	}
@@ -113,7 +126,7 @@ func (f *fakeBackend) Tailnet() TailnetStatus {
 func (f *fakeBackend) Encoders() []EncoderInfo { defer f.lock()(); return f.encoders }
 func (f *fakeBackend) Settings() Settings      { defer f.lock()(); return f.settings }
 func (f *fakeBackend) Pairing() PairState      { defer f.lock()(); return f.pair }
-func (f *fakeBackend) CancelPairing()          { defer f.lock()(); f.cancels++; f.pair = PairState{} }
+func (f *fakeBackend) CancelPairing()          { defer f.mut()(); f.cancels++; f.pair = PairState{} }
 
 func (f *fakeBackend) Connect(ctx context.Context, target string) error {
 	f.mu.Lock()
@@ -131,27 +144,27 @@ func (f *fakeBackend) Connect(ctx context.Context, target string) error {
 }
 
 func (f *fakeBackend) RenameHost(id, alias string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.renames = append(f.renames, [2]string{id, alias})
 	return f.renameErr
 }
 
 func (f *fakeBackend) RemoveHost(id string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.removes = append(f.removes, id)
 	f.hosts = slices.DeleteFunc(f.hosts, func(h HostInfo) bool { return h.ID == id })
 	return nil
 }
 
 func (f *fakeBackend) SetHosting(ctx context.Context, on bool) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.hostingCalls = append(f.hostingCalls, on)
 	f.hosting.On = on
 	return nil
 }
 
 func (f *fakeBackend) SaveSettings(s Settings) error {
-	defer f.lock()()
+	defer f.mut()()
 	if f.saveErr != nil {
 		return f.saveErr
 	}
@@ -175,7 +188,7 @@ func (f *fakeBackend) Overrides(hostID string) defaults.UserOverrides {
 }
 
 func (f *fakeBackend) SaveOverrides(hostID string, o defaults.UserOverrides) error {
-	defer f.lock()()
+	defer f.mut()()
 	if f.ovErr != nil {
 		return f.ovErr
 	}
@@ -190,7 +203,7 @@ func (f *fakeBackend) SaveOverrides(hostID string, o defaults.UserOverrides) err
 func (f *fakeBackend) OverlayLayout() OverlayLayout { defer f.lock()(); return f.layout }
 
 func (f *fakeBackend) SaveOverlayLayout(l OverlayLayout) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.layoutSaves++
 	f.layout = l
 	return nil
@@ -202,14 +215,14 @@ func (f *fakeBackend) override(hostID string) defaults.UserOverrides {
 }
 
 func (f *fakeBackend) SubmitPIN(ctx context.Context, pin string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.pins = append(f.pins, pin)
 	f.pair.Status = PairPaired
 	return f.pinErr
 }
 
 func (f *fakeBackend) TrustTailscalePeer(ctx context.Context) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.trusts++
 	f.pair.Status = PairPaired
 	return nil
@@ -228,7 +241,7 @@ func (f *fakeBackend) LastSession() (SessionStats, bool) {
 func (f *fakeBackend) HostSettings() HostSettings { defer f.lock()(); return f.hostSettings }
 
 func (f *fakeBackend) SetHostSettings(s HostSettings) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.hostSaves++
 	f.hostSettings = s
 	return nil
@@ -237,7 +250,7 @@ func (f *fakeBackend) SetHostSettings(s HostSettings) error {
 func (f *fakeBackend) Displays() []DisplayInfo { defer f.lock()(); return f.displays }
 
 func (f *fakeBackend) MeasureEncoder(ctx context.Context, gpu string) (float64, error) {
-	defer f.lock()()
+	defer f.mut()()
 	f.measures = append(f.measures, gpu)
 	for _, e := range f.encoders {
 		if e.GPU == gpu {
@@ -255,14 +268,14 @@ func (f *fakeBackend) PairedClients() []PairedClient {
 }
 
 func (f *fakeBackend) RevokeClient(fp string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.revokes = append(f.revokes, fp)
 	f.paired = slices.DeleteFunc(f.paired, func(c PairedClient) bool { return c.Fingerprint == fp })
 	return nil
 }
 
 func (f *fakeBackend) RevokeAllClients() error {
-	defer f.lock()()
+	defer f.mut()()
 	f.revokes = append(f.revokes, "*")
 	f.paired = nil
 	return nil
@@ -271,7 +284,7 @@ func (f *fakeBackend) RevokeAllClients() error {
 func (f *fakeBackend) ClientName() string { defer f.lock()(); return f.clientName }
 
 func (f *fakeBackend) SetClientName(name string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.clientName = name
 	return nil
 }
@@ -286,33 +299,33 @@ func (f *fakeBackend) Hotkeys() []Hotkey {
 }
 
 func (f *fakeBackend) SetHotkey(a HotkeyAction, chord string) error {
-	defer f.lock()()
+	defer f.mut()()
 	return f.keys.SetHotkey(a, chord, "darwin")
 }
 
 func (f *fakeBackend) ResetHotkey(a HotkeyAction) error {
-	defer f.lock()()
+	defer f.mut()()
 	return f.keys.ResetHotkey(a, "darwin")
 }
 
-func (f *fakeBackend) ResetAllHotkeys() error { defer f.lock()(); f.keys.ResetAllHotkeys(); return nil }
+func (f *fakeBackend) ResetAllHotkeys() error { defer f.mut()(); f.keys.ResetAllHotkeys(); return nil }
 
 func (f *fakeBackend) NeverSend() []string { defer f.lock()(); return slices.Clone(f.keys.NeverSend) }
 
 func (f *fakeBackend) AddNeverSend(chord string) error {
-	defer f.lock()()
+	defer f.mut()()
 	return f.keys.AddNeverSend(chord)
 }
 
 func (f *fakeBackend) RemoveNeverSend(chord string) error {
-	defer f.lock()()
+	defer f.mut()()
 	return f.keys.RemoveNeverSend(chord)
 }
 
-func (f *fakeBackend) SendCtrlAltDel() { defer f.lock()(); f.ctrlAltDels++ }
+func (f *fakeBackend) SendCtrlAltDel() { defer f.mut()(); f.ctrlAltDels++ }
 
 func (f *fakeBackend) SwitchDisplay() error {
-	defer f.lock()()
+	defer f.mut()()
 	f.switches++
 	return f.switchErr
 }
@@ -325,7 +338,7 @@ func (f *fakeBackend) HostDisplays(hostID string) []DisplayInfo {
 // SelectHostDisplay moves the fake stream to id, as a host's new Stream
 // would.
 func (f *fakeBackend) SelectHostDisplay(id string) error {
-	defer f.lock()()
+	defer f.mut()()
 	f.selected = append(f.selected, id)
 	if f.selectErr != nil {
 		return f.selectErr
@@ -338,7 +351,7 @@ func (f *fakeBackend) SelectHostDisplay(id string) error {
 	return nil
 }
 
-func (f *fakeBackend) KickClient() error { defer f.lock()(); f.kicks++; return nil }
+func (f *fakeBackend) KickClient() error { defer f.mut()(); f.kicks++; return nil }
 
 func (f *fakeBackend) AudioDevices() AudioDevices { defer f.lock()(); return f.audioDevices }
 
@@ -349,9 +362,8 @@ func (f *fakeBackend) RunningApps() []string { defer f.lock()(); return slices.C
 func (f *fakeBackend) PrivacyModeProblem() string { defer f.lock()(); return f.privacyProblem }
 
 func (f *fakeBackend) set(fn func(f *fakeBackend)) {
-	f.mu.Lock()
+	defer f.mut()()
 	fn(f)
-	f.mu.Unlock()
 }
 
 func sampleHosts() []HostInfo {
