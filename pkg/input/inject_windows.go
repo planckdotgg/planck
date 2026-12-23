@@ -4,9 +4,11 @@ package input
 
 import (
 	"fmt"
+	"io"
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/planckdotgg/planck/internal/win"
@@ -69,7 +71,8 @@ type inputRecord struct {
 // then. Gamepads plug into ViGEmBus virtual controllers the first time
 // each sends a state; without ViGEmBus they return ErrUnsupported.
 type SendInputInjector struct {
-	in inputRecord
+	repeat keyRepeat
+	in     inputRecord
 	// post replaces SendInput in tests, which must never move the cursor.
 	post func(*inputRecord) error
 	// resync moves the calling OS thread onto the input desktop after a
@@ -149,7 +152,21 @@ func NewInjector() (*SendInputInjector, error) {
 	if err := procSendInput.Find(); err != nil {
 		return nil, fmt.Errorf("input: %w", err)
 	}
-	return &SendInputInjector{resync: win.SyncThreadDesktop}, nil
+	s := &SendInputInjector{resync: win.SyncThreadDesktop}
+	spi := syscall.NewLazyDLL("user32.dll").NewProc("SystemParametersInfoW")
+	const (
+		spiGetKeyboardDelay = 0x0016
+		spiGetKeyboardSpeed = 0x000A
+	)
+	var value uint32
+	if ok, _, _ := spi.Call(spiGetKeyboardDelay, 0, uintptr(unsafe.Pointer(&value)), 0); ok != 0 && value <= 3 {
+		s.repeat.delay = time.Duration(value+1) * 250 * time.Millisecond
+	}
+	if ok, _, _ := spi.Call(spiGetKeyboardSpeed, 0, uintptr(unsafe.Pointer(&value)), 0); ok != 0 && value <= 31 {
+		// Windows maps 0..31 to approximately 2.5..30 characters per second.
+		s.repeat.interval = time.Duration(float64(time.Second) / (2.5 + 27.5*float64(value)/31))
+	}
+	return s, nil
 }
 
 // send posts s.in. SendInput fails on a thread whose desktop no longer
@@ -199,7 +216,7 @@ func (s *SendInputInjector) TraceSends(on func() bool, f func(SentMouse)) {
 	s.traceOn, s.sent = on, f
 }
 
-func (s *SendInputInjector) key(k KeyEvent) error {
+func (s *SendInputInjector) key(k KeyEvent, _ bool) error {
 	scan, ext, vk, ok := windowsScan(k.Usage)
 	if !ok {
 		return fmt.Errorf("%w: HID usage 0x%02x", ErrUnsupported, k.Usage)
@@ -247,9 +264,14 @@ func (s *SendInputInjector) Inject(ev Event) error {
 	if err := ev.validate(); err != nil {
 		return err
 	}
+	s.repeat.mu.Lock()
+	defer s.repeat.mu.Unlock()
+	if s.repeat.closed {
+		return io.ErrClosedPipe
+	}
 	switch ev.Type {
 	case TypeKey:
-		return s.key(ev.Key)
+		return s.repeat.inject(ev.Key, s.key)
 	case TypeMouseMoveAbs:
 		dx, dy, flags := s.absMove(ev.MouseAbs)
 		return s.mouse(dx, dy, 0, flags)
@@ -276,8 +298,12 @@ func (s *SendInputInjector) Inject(ev Event) error {
 	return fmt.Errorf("%w: type %d", ErrInvalid, ev.Type)
 }
 
-// Close unplugs the virtual controllers.
+// Close stops key repeat and unplugs the virtual controllers.
 func (s *SendInputInjector) Close() error {
+	s.repeat.mu.Lock()
+	defer s.repeat.mu.Unlock()
+	s.repeat.closed = true
+	s.repeat.stop()
 	s.padMu.Lock()
 	defer s.padMu.Unlock()
 	if s.pads == nil {

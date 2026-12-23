@@ -5,6 +5,7 @@ package input
 import (
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -74,10 +75,11 @@ const (
 	evOtherUp      = 26
 	evOtherDragged = 27
 
-	fieldClickState = 1
-	fieldButton     = 3
-	fieldDeltaX     = 4
-	fieldDeltaY     = 5
+	fieldClickState         = 1
+	fieldButton             = 3
+	fieldDeltaX             = 4
+	fieldDeltaY             = 5
+	fieldKeyboardAutorepeat = 8
 	// fieldSourceUserData is kCGEventSourceUserData.
 	fieldSourceUserData = 42
 
@@ -113,6 +115,7 @@ func macFlags(mods uint8) uint64 {
 // Absolute moves and pointer clamping cover the main display. Gamepads
 // return ErrUnsupported.
 type CGEventInjector struct {
+	repeat keyRepeat
 	source uintptr
 	held   [ButtonX2 + 1]bool
 	clicks clickTracker
@@ -216,22 +219,34 @@ func (c *CGEventInjector) button(b MouseButton) error {
 	return c.post(ev)
 }
 
+func (c *CGEventInjector) key(k KeyEvent, repeat bool) error {
+	code, ok := MacFromHID(k.Usage)
+	if !ok {
+		return fmt.Errorf("%w: HID usage 0x%02x", ErrUnsupported, k.Usage)
+	}
+	e := cgEventCreateKeyboardEvent(c.source, code, k.Pressed)
+	if e != 0 {
+		if repeat {
+			cgEventSetIntegerValueField(e, fieldKeyboardAutorepeat, 1)
+		}
+		cgEventSetFlags(e, macFlags(k.Modifiers))
+		cgEventSetIntegerValueField(e, fieldSourceUserData, InjectMarker)
+	}
+	return c.post(e)
+}
+
 func (c *CGEventInjector) Inject(ev Event) error {
 	if err := ev.validate(); err != nil {
 		return err
 	}
+	c.repeat.mu.Lock()
+	defer c.repeat.mu.Unlock()
+	if c.repeat.closed {
+		return io.ErrClosedPipe
+	}
 	switch ev.Type {
 	case TypeKey:
-		code, ok := MacFromHID(ev.Key.Usage)
-		if !ok {
-			return fmt.Errorf("%w: HID usage 0x%02x", ErrUnsupported, ev.Key.Usage)
-		}
-		e := cgEventCreateKeyboardEvent(c.source, code, ev.Key.Pressed)
-		if e != 0 {
-			cgEventSetFlags(e, macFlags(ev.Key.Modifiers))
-			cgEventSetIntegerValueField(e, fieldSourceUserData, InjectMarker)
-		}
-		return c.post(e)
+		return c.repeat.inject(ev.Key, c.key)
 	case TypeMouseMoveAbs:
 		b := mainDisplayBounds()
 		at := cgPoint{scaleAbs(ev.MouseAbs.X, b.Origin.X, b.Size.W), scaleAbs(ev.MouseAbs.Y, b.Origin.Y, b.Size.H)}
@@ -258,6 +273,10 @@ func (c *CGEventInjector) Inject(ev Event) error {
 }
 
 func (c *CGEventInjector) Close() error {
+	c.repeat.mu.Lock()
+	defer c.repeat.mu.Unlock()
+	c.repeat.closed = true
+	c.repeat.stop()
 	if c.source != 0 {
 		apple.CFRelease(c.source)
 		c.source = 0

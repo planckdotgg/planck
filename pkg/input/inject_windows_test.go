@@ -174,6 +174,7 @@ func TestInjectSystemKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	s.Close()
 	want := []sent{
 		{0x5B, keyeventfScanCode | keyeventfExtendedKey},
 		{0x5B, keyeventfScanCode | keyeventfExtendedKey | keyeventfKeyUp},
@@ -213,6 +214,7 @@ func TestTraceSends(t *testing.T) {
 	} {
 		s.Inject(ev)
 	}
+	s.Close()
 	dx, dy, flags := s.absMove(MouseMoveAbs{X: 32768, Y: 0})
 	want := []SentMouse{
 		{Flags: flags, DX: dx, DY: dy},
