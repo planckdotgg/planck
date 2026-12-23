@@ -85,6 +85,7 @@ if command -v create-dmg >/dev/null; then
     --volicon "$app/Contents/Resources/AppIcon.icns" \
     --window-pos 200 120 \
     --window-size 600 400 \
+    --background packaging/macos/background.tiff \
     --icon-size 100 \
     --icon "Planck.app" 150 190 \
     --hide-extension "Planck.app" \
