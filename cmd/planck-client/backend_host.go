@@ -108,8 +108,8 @@ func applyHostSettings(c *config.HostConfig, s ui.HostSettings) error {
 	c.NoInput = !s.AllowInput
 	c.FileTransfer = s.FileTransfer
 	c.Clipboard = string(s.Clipboard)
-	if s.Clipboard == ui.ClipboardOff {
-		c.Clipboard = ""
+	if c.Clipboard == "" {
+		c.Clipboard = config.ClipboardOff
 	}
 	c.ControlPort, c.MediaPort, c.DiscoveryPort = uint16(s.Ports.Control), uint16(s.Ports.Media), uint16(s.Ports.Discovery)
 	c.AudioDevice, c.AudioExcludeApps = s.AudioDevice, config.NewAppList(s.ExcludeApps.Names()...)

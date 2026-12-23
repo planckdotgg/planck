@@ -284,6 +284,7 @@ type Host struct {
 	// input is dropped.
 	inputOwner *transport.Session
 	inputOrder inputOrder
+	keyWatch   *time.Timer
 	retired    map[*transport.Session]struct{}
 	// injMu orders every use of inject against Stop closing it; injClosed
 	// is set once Stop let go of held and closed inject.
@@ -504,7 +505,7 @@ func (h *Host) revoke(fps []string) error {
 		fp := st.sess.PeerFingerprint()
 		if fps == nil || slices.Contains(fps, hex.EncodeToString(fp[:])) {
 			h.cancelFilesLocked()
-			h.cur = nil
+			h.clearStreamLocked(false)
 		} else {
 			st = nil
 		}
@@ -758,10 +759,17 @@ func (h *Host) watchTrust(ctx context.Context) {
 				continue
 			}
 			h.cancelFilesLocked()
-			h.cur = nil
+			h.clearStreamLocked(false)
 			h.mu.Unlock()
 			h.stopWithin(st)
 		}
+	}
+}
+
+func (h *Host) clearStreamLocked(reconnect bool) {
+	h.cur = nil
+	if clip := h.clip.Load(); clip != nil {
+		clip.disconnected(reconnect)
 	}
 }
 
@@ -827,7 +835,7 @@ func (h *Host) acceptLoop(ctx context.Context) {
 			h.mu.Lock()
 			if h.cur == st {
 				h.cancelFilesLocked()
-				h.cur = nil
+				h.clearStreamLocked(true)
 			}
 			replaced := h.cur != nil
 			h.mu.Unlock()
@@ -1045,7 +1053,7 @@ func (h *Host) preempt(fp [32]byte, name string) error {
 	h.mu.Lock()
 	st := h.cur
 	h.cancelFilesLocked()
-	h.cur = nil
+	h.clearStreamLocked(true)
 	h.mu.Unlock()
 	if st == nil {
 		// What is held is from a client that already left, whose stream
@@ -1225,7 +1233,15 @@ func (h *Host) injectHeld(from *transport.Session, seq uint32, ev input.Event) (
 	if from != nil && from.PeerFeatures()&wire.FeatureInputSync != 0 && !h.inputOrder.accept(seq, ev) {
 		return false, nil
 	}
-	return h.injectLocked(ev)
+	ok, err := h.injectLocked(ev)
+	if ok && from != nil && ev.Type == input.TypeKey {
+		if ev.Key.Pressed {
+			h.watchKeysLocked(from)
+		} else if !h.held.AnyKeyDown() {
+			h.stopKeyWatchLocked()
+		}
+	}
+	return ok, err
 }
 
 func (h *Host) injectLocked(ev input.Event) (bool, error) {
@@ -1330,9 +1346,52 @@ func (h *Host) closeInput() {
 	}
 }
 
+// InputSync clients refresh held keys every 150ms. Don't keep typing until
+// the transport idle timeout if the client disappears without a release.
+func (h *Host) watchKeysLocked(from *transport.Session) {
+	const timeout = 500 * time.Millisecond
+	h.stopKeyWatchLocked()
+	legacy := from.PeerFeatures()&wire.FeatureInputSync == 0
+	var received uint64
+	if legacy {
+		received = from.Stats().PacketsReceived
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(timeout, func() {
+		h.injMu.Lock()
+		defer h.injMu.Unlock()
+		if h.keyWatch != timer || h.inputOwner != from || h.injClosed {
+			return
+		}
+		// Older clients have no snapshots; rely on authenticated packet activity.
+		if legacy {
+			if n := from.Stats().PacketsReceived; n != received {
+				received = n
+				timer.Reset(timeout)
+				return
+			}
+		}
+		h.keyWatch = nil
+		h.releaseEventsLocked(h.held.ReleaseKeys())
+	})
+	h.keyWatch = timer
+}
+
+func (h *Host) stopKeyWatchLocked() {
+	if h.keyWatch != nil {
+		h.keyWatch.Stop()
+		h.keyWatch = nil
+	}
+}
+
 func (h *Host) releaseLocked() {
+	h.stopKeyWatchLocked()
 	h.inputOrder.down = 0
-	for _, ev := range h.held.Release() {
+	h.releaseEventsLocked(h.held.Release())
+}
+
+func (h *Host) releaseEventsLocked(events []input.Event) {
+	for _, ev := range events {
 		if err := h.inject.Inject(ev); err != nil {
 			h.logf("planck: let go of %+v: %v", ev, err)
 		}
@@ -1574,6 +1633,9 @@ func (h *Host) reconcileInput(from *transport.Session, m *wire.InputState) {
 	defer h.injMu.Unlock()
 	if h.injClosed || h.inject == nil || from != h.inputOwner || !h.inputOrder.barrier.advance(m.Seq) {
 		return
+	}
+	if from != nil && len(m.Keys) != 0 {
+		h.watchKeysLocked(from)
 	}
 	var keys [256]bool
 	for _, u := range m.Keys {

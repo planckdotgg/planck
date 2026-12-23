@@ -115,3 +115,16 @@ func TestSnapshotOrder(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestMissingHeldSnapshotsReleaseKeys(t *testing.T) {
+	inj := newPadInjector()
+	h := startPadHost(t, config.DefaultGamepadConfig(), inj)
+	connectPadClient(t, h, nil)
+	waitFor(t, "host stream", func() bool { return h.current() != nil })
+	from := h.current().sess
+	h.onInput(from, wire.Input{Seq: 1, Type: wire.InputKey, Code: input.KeyW, Down: true})
+	waitFor(t, "watchdog release", func() bool { return len(inj.events()) >= 2 })
+	if got := inj.events(); len(got) != 2 || got[1].Key.Pressed || got[1].Key.Usage != input.KeyW {
+		t.Fatal(got)
+	}
+}

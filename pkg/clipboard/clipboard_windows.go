@@ -116,7 +116,7 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		b := v.(*board)
 		switch message {
 		case wmClipboardUpdate:
-			b.retries = 5
+			b.retryDelay = 50
 			b.changed()
 			return 0
 		case wmTimer:
@@ -154,11 +154,11 @@ type board struct {
 	ops  chan func()
 	done chan struct{}
 
-	mu      sync.Mutex
-	watch   func(Item)
-	closed  bool
-	retries int
-	lastSeq uintptr // set on the window thread only
+	mu         sync.Mutex
+	watch      func(Item)
+	closed     bool
+	retryDelay uintptr
+	lastSeq    uintptr // set on the window thread only
 }
 
 func openBoard() (Board, error) {
@@ -256,10 +256,8 @@ func (b *board) changed() {
 	}
 	// A busy clipboard may not generate another WM_CLIPBOARDUPDATE.
 	if !b.open() {
-		if b.retries > 0 {
-			b.retries--
-			procSetTimer.Call(b.hwnd, 1, 50, 0)
-		}
+		procSetTimer.Call(b.hwnd, 1, b.retryDelay, 0)
+		b.retryDelay = min(1000, b.retryDelay*2)
 		return
 	}
 	it, ok := readOpen()

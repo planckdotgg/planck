@@ -1009,6 +1009,13 @@ func (c *Client) pin(key string, r resolved, name string, fp [32]byte) error {
 // stream off a route that stalls or drops, and onto the LAN when that is
 // preferred and answers.
 func (c *Client) watchRoutes(cc *conn, t Target) {
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.conn == cc && c.clip != nil {
+			c.clip.disconnected(false)
+		}
+	}()
 	c.mu.Lock()
 	rc := c.cfg.Route
 	c.mu.Unlock()
@@ -2238,6 +2245,9 @@ func (c *Client) Disconnect() {
 	c.mu.Lock()
 	cc := c.conn
 	c.conn = nil
+	if c.clip != nil {
+		c.clip.disconnected(false)
+	}
 	c.mu.Unlock()
 	if cc != nil {
 		cc.close()

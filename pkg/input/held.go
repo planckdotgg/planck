@@ -27,6 +27,13 @@ func (h *Held) Note(ev Event) {
 	}
 }
 
+// AnyKeyDown reports whether the keyboard needs a release watchdog.
+func (h *Held) AnyKeyDown() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.keys != [256]bool{}
+}
+
 // KeyDown reports whether the key with usage is held.
 func (h *Held) KeyDown(usage uint16) bool {
 	h.mu.Lock()
@@ -63,6 +70,18 @@ func (h *Held) Release() []Event {
 			out = append(out, Event{Type: TypeMouseButton, Button: MouseButton{Button: Button(b)}})
 		}
 	}
+	h.buttons = [ButtonX2 + 1]bool{}
+	return h.releaseKeys(out)
+}
+
+// ReleaseKeys releases the keyboard without interrupting a mouse drag.
+func (h *Held) ReleaseKeys() []Event {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.releaseKeys(nil)
+}
+
+func (h *Held) releaseKeys(out []Event) []Event {
 	mods := h.modifiers()
 	for u, down := range h.keys {
 		if down && (uint16(u) < KeyLeftControl || uint16(u) > KeyRightGUI) {
@@ -75,6 +94,6 @@ func (h *Held) Release() []Event {
 			out = append(out, Event{Type: TypeKey, Key: KeyEvent{Usage: u, Modifiers: mods}})
 		}
 	}
-	h.keys, h.buttons = [256]bool{}, [ButtonX2 + 1]bool{}
+	h.keys = [256]bool{}
 	return out
 }

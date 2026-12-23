@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -41,7 +42,9 @@ type clipSync struct {
 
 	cfg     atomic.Pointer[ClipboardConfig]
 	pending atomic.Pointer[pendingCopy]
-	peer    atomic.Pointer[[32]byte]
+	peerMu  sync.Mutex
+	peer    *[32]byte
+	expiry  *time.Timer
 	wake    chan struct{}
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -78,8 +81,43 @@ type pendingCopy struct {
 
 func (s *clipSync) connected(sess *transport.Session) {
 	fp := sess.PeerFingerprint()
-	s.peer.Store(&fp)
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if s.expiry != nil {
+		s.expiry.Stop()
+		s.expiry = nil
+	}
+	if s.peer == nil || *s.peer != fp {
+		s.pending.Store(nil)
+		s.peer = &fp
+	}
 	s.notify()
+}
+
+// A brief gap during a route switch may still belong to the same peer.
+// Explicit disconnects and revocations end sharing immediately.
+func (s *clipSync) disconnected(reconnect bool) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if s.expiry != nil {
+		s.expiry.Stop()
+		s.expiry = nil
+	}
+	if !reconnect || s.peer == nil {
+		s.peer = nil
+		s.pending.Store(nil)
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(10*time.Second, func() {
+		s.peerMu.Lock()
+		defer s.peerMu.Unlock()
+		if s.expiry == timer {
+			s.peer, s.expiry = nil, nil
+			s.pending.Store(nil)
+		}
+	})
+	s.expiry = timer
 }
 
 func (s *clipSync) notify() {
@@ -91,10 +129,12 @@ func (s *clipSync) notify() {
 
 // The watcher never waits on a network write. Only the newest change waits.
 func (s *clipSync) changed(it clipboard.Item) {
-	if !s.config().Send {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if s.peer == nil || !s.config().Send {
 		return
 	}
-	s.pending.Store(&pendingCopy{item: it, peer: s.peer.Load()})
+	s.pending.Store(&pendingCopy{item: it, peer: s.peer})
 	s.notify()
 }
 
@@ -114,15 +154,16 @@ func (s *clipSync) sendLoop(ctx context.Context) {
 		if sess == nil {
 			continue
 		}
-		if pending.peer != nil && *pending.peer != sess.PeerFingerprint() {
+		if pending.peer == nil || *pending.peer != sess.PeerFingerprint() {
 			s.pending.CompareAndSwap(pending, nil)
 			continue
 		}
-		if !s.peerReceives() || !s.pending.CompareAndSwap(pending, nil) {
+		if !s.peerReceives() || s.pending.Load() != pending {
 			continue
 		}
 		it := pending.item
 		if it.TooLarge() {
+			s.pending.CompareAndSwap(pending, nil)
 			s.skipped.Add(1)
 			s.logf("planck: clipboard item of %d MiB not shared (the limit is 16 MiB)", it.Size>>20)
 			continue
@@ -141,9 +182,10 @@ func (s *clipSync) sendLoop(ctx context.Context) {
 		case errors.Is(err, transport.ErrPeerUnsupported):
 		default:
 			// A route may have closed mid-write. Wait for a wake, never spin.
-			s.pending.CompareAndSwap(nil, pending)
 			s.logf("planck: clipboard not shared: %v", err)
+			continue
 		}
+		s.pending.CompareAndSwap(pending, nil)
 	}
 }
 
@@ -153,7 +195,12 @@ func (s *clipSync) incoming(c *wire.Clip) {
 		return
 	}
 	applied, err := s.guard.Transfer(c.Hash, func() error {
-		return s.board.Write(clipboard.Item{Format: clipboard.Format(c.Format), Data: c.Data, Size: len(c.Data)})
+		older := s.pending.Load()
+		err := s.board.Write(clipboard.Item{Format: clipboard.Format(c.Format), Data: c.Data, Size: len(c.Data)})
+		if err == nil {
+			s.pending.CompareAndSwap(older, nil)
+		}
+		return err
 	})
 	if err != nil {
 		s.logf("planck: clipboard not applied: %v", err)
@@ -170,6 +217,7 @@ func (s *clipSync) stats() ClipboardStats {
 
 func (s *clipSync) close() {
 	s.cancel()
+	s.disconnected(false)
 	<-s.done
 	s.board.Close()
 }

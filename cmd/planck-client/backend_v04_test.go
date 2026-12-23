@@ -385,3 +385,13 @@ func TestPairingKeepsTheCheckedFingerprint(t *testing.T) {
 		t.Fatalf("the other host paired %d clients", n)
 	}
 }
+
+func TestHostClipboardOffIsExplicit(t *testing.T) {
+	c := config.DefaultHostConfig(t.TempDir())
+	if err := applyHostSettings(&c, hostSettingsFrom(c)); err != nil {
+		t.Fatal(err)
+	}
+	if c.Clipboard != config.ClipboardOff {
+		t.Fatalf("saved clipboard = %q", c.Clipboard)
+	}
+}

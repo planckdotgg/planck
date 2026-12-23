@@ -1,10 +1,15 @@
 package session
 
 import (
+	"crypto/sha256"
+	"testing"
+	"testing/synctest"
+	"time"
+
 	"github.com/planckdotgg/planck/pkg/clipboard"
 	"github.com/planckdotgg/planck/pkg/config"
-	"testing"
-	"time"
+	"github.com/planckdotgg/planck/pkg/transport"
+	"github.com/planckdotgg/planck/pkg/wire"
 )
 
 func TestPendingClipboard(t *testing.T) {
@@ -51,4 +56,56 @@ func TestHostStoredClipboard(t *testing.T) {
 	if h.cfg.Clipboard != (ClipboardConfig{Receive: true}) {
 		t.Fatalf("stored clipboard ignored: %+v", h.cfg.Clipboard)
 	}
+}
+
+// Windows doesn't notify the watcher about our own clipboard writes.
+type quietBoard struct{ memBoard }
+
+func (*quietBoard) Write(clipboard.Item) error { return nil }
+
+func TestClipboardPeerScope(t *testing.T) {
+	b := new(quietBoard)
+	s, err := startClipSync(b, ClipboardConfig{Send: true, Receive: true}, func() *transport.Session { return nil }, nil, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	item := clipboard.Item{Format: clipboard.Text, Data: []byte("local")}
+	b.copy(item)
+	if s.pending.Load() != nil {
+		t.Fatal("queued before first connection")
+	}
+	sess := new(transport.Session)
+	s.connected(sess)
+	s.disconnected(true)
+	b.copy(item)
+	s.connected(sess)
+	if s.pending.Load() == nil {
+		t.Fatal("lost pending across reconnect")
+	}
+	data := []byte("newer")
+	s.incoming(&wire.Clip{Format: wire.ClipFormat(clipboard.Text), Hash: sha256.Sum256(data), Data: data})
+	if s.pending.Load() != nil {
+		t.Fatal("kept stale pending after remote write")
+	}
+	b.copy(item)
+	s.disconnected(false)
+	b.copy(item)
+	if s.pending.Load() != nil {
+		t.Fatal("queued after explicit disconnect")
+	}
+}
+
+func TestClipboardReconnectExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &clipSync{}
+		s.connected(new(transport.Session))
+		s.pending.Store(&pendingCopy{peer: s.peer})
+		s.disconnected(true)
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		if s.pending.Load() != nil || s.peer != nil {
+			t.Fatal("retained disconnected clipboard")
+		}
+	})
 }

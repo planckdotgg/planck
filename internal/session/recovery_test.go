@@ -87,6 +87,7 @@ func TestClipboardRetriesSend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.connected(sess)
 	data := []byte("same")
 	b.copy(clipboard.Item{Format: clipboard.Text, Data: data})
 	waitFor(t, "send", func() bool { return attempts.Load() > 0 })

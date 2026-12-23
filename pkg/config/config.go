@@ -93,7 +93,7 @@ type HostConfig struct {
 	// NoInput ignores clients' keyboard, mouse and gamepad.
 	NoInput bool `json:"noInput,omitempty"`
 	// Clipboard is what the host shares: one of the Clipboard constants,
-	// empty is off.
+	// omitted uses the launcher default (GUI off, standalone host both).
 	Clipboard              string `json:"clipboard,omitempty"`
 	Codec                  string `json:"codec"`
 	Chroma                 string `json:"chroma"`
@@ -321,9 +321,13 @@ func LoadHostConfig(dir string) (HostConfig, error) {
 	cfg := DefaultHostConfig(dir)
 	var saved struct {
 		DiscoveryPort *uint16 `json:"discoveryPort"`
+		Clipboard     *string `json:"clipboard"`
 	}
 	if err := loadJSON(filepath.Join(dir, HostConfigFile), &cfg, &saved); err != nil {
 		return HostConfig{}, err
+	}
+	if saved.Clipboard != nil && *saved.Clipboard == "" {
+		cfg.Clipboard = ClipboardOff
 	}
 	cfg.moveOldDefaultPorts(saved.DiscoveryPort)
 	return cfg, cfg.Validate()

@@ -146,7 +146,7 @@ func (h *Host) setStarted(on bool) {
 func (h *Host) KickClient() error {
 	h.mu.Lock()
 	st := h.cur
-	h.cur = nil
+	h.clearStreamLocked(false)
 	h.mu.Unlock()
 	if st == nil {
 		return ErrNoClient

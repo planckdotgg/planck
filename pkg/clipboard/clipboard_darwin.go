@@ -112,24 +112,31 @@ func (p *pasteboard) Read() (it Item, ok bool, err error) {
 		before := objc.Send[int](pb, sel("changeCount"))
 		it, ok = p.read()
 		// The data and its concealment markers must belong to the same copy.
-		if before != objc.Send[int](pb, sel("changeCount")) {
+		if (ok && skipPasteboard(pb)) || before != objc.Send[int](pb, sel("changeCount")) {
 			it, ok = Item{}, false
 		}
 	})
 	return it, ok, nil
 }
 
-// read must run inside withPool.
-func (p *pasteboard) read() (Item, bool) {
-	pb := p.pb()
+func skipPasteboard(pb objc.ID) bool {
 	types := pb.Send(sel("types"))
 	if types == 0 {
-		return Item{}, false
+		return true
 	}
 	for _, t := range skipTypes {
 		if objc.Send[bool](types, sel("containsObject:"), nsString(t)) {
-			return Item{}, false
+			return true
 		}
+	}
+	return false
+}
+
+// read must run inside withPool.
+func (p *pasteboard) read() (Item, bool) {
+	pb := p.pb()
+	if skipPasteboard(pb) {
+		return Item{}, false
 	}
 	if s := pb.Send(sel("stringForType:"), nsString(typeText)); s != 0 {
 		n := objc.Send[int](s, sel("lengthOfBytesUsingEncoding:"), utf8Encoding)
@@ -227,6 +234,7 @@ func (p *pasteboard) Watch(ctx context.Context, onChange func(Item)) error {
 				last = n
 				// Owners can declare types before supplying data at the same count.
 				retries = 5
+				continue // Allow a poll for owners to finish adding concealment markers.
 			}
 			if retries > 0 {
 				retries--
