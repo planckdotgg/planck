@@ -1,13 +1,14 @@
 # Build the Windows release files in dist\:
 #   planck-<version>-windows-x64.zip         the portable app folder
 #   planck-<version>-windows-x64-setup.exe   with -Installer (Inno Setup 6)
+#   planck-<version>-windows-x64.msi         with -Installer (WiX 5)
 # each with its .sha256.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\bundle-windows.ps1 [-Installer]
 #
 # Signing: pass -SignCert <file.pfx> and -SignPassword, or set
-# PLANCK_SIGN_CERT and PLANCK_SIGN_PASSWORD, and signtool signs both exes and
-# the installer. Without a certificate nothing is signed, and SmartScreen
+# PLANCK_SIGN_CERT and PLANCK_SIGN_PASSWORD, and signtool signs the executables and
+# both installers. Without a certificate nothing is signed, and SmartScreen
 # warns on download.
 param(
     [switch]$Installer,
@@ -73,7 +74,7 @@ if ($SignCert) {
     }
     if (-not $signtool) { throw 'a signing certificate was given, but signtool.exe was not found' }
 } else {
-    Write-Warning 'No signing certificate: the exes and the installer are not signed, and SmartScreen will warn.'
+    Write-Warning 'No signing certificate: the executables and installers are not signed, and SmartScreen will warn.'
 }
 function Sign-File([string]$path) {
     if (-not $signtool) { return }
@@ -96,6 +97,9 @@ Remove-Item -Recurse -Force $stage
 Write-Sha256 $zip
 
 if ($Installer) {
+    $helper = Join-Path $dist 'windows-x64\service-setup.exe'
+    Invoke-Checked 'service setup' { go build -trimpath '-ldflags=-s -w -H=windowsgui' -o $helper .\scripts\service-setup }
+    Sign-File $helper
     $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
     if (-not $iscc) {
         $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -108,5 +112,12 @@ if ($Installer) {
     Sign-File $setup
     Write-Sha256 $setup
     Write-Host "==> installer: $setup"
+
+    $msi = Join-Path $dist "$name.msi"
+    Invoke-Checked 'installer (WiX)' {
+        wix build -arch x64 -pdbtype none -d "AppVersionNumeric=$(($version -split '-', 2)[0])" -d "SourceDir=$app" -o $msi packaging\windows\Planck.wxs
+    }
+    Sign-File $msi
+    Write-Sha256 $msi
 }
 Get-ChildItem $dist -File | Format-Table Name, Length

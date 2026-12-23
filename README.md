@@ -9,13 +9,13 @@ Open-source, low-latency game streaming: a host and a native desktop client, wri
 
 | Platform | File |
 |---|---|
-| Windows 10 (2004) or later, x64 | [Installer](https://planck.gg/api/download?platform=windows) (`planck-<version>-windows-x64-setup.exe`), or the portable `planck-<version>-windows-x64.zip` |
+| Windows 10 (2004) or later, x64 | [Installer](https://planck.gg/api/download?platform=windows) (`planck-<version>-windows-x64-setup.exe`), machine-wide `planck-<version>-windows-x64.msi`, or portable `planck-<version>-windows-x64.zip` |
 | macOS 14 or later | [Apple silicon DMG](https://planck.gg/api/download?platform=macos) (`planck-<version>-macos-arm64.dmg`), or `planck-<version>-macos-amd64.dmg` for Intel Macs |
 | Linux x86_64, aarch64 | `planck-<version>-linux-<arch>.tar.gz`: a command-line preview with no desktop window or streaming yet |
 
 Every file is on the [Releases](https://github.com/planckdotgg/planck/releases) page, with `SHA256SUMS.txt`.
 
-The Windows installer needs no administrator rights. It installs `planck-client.exe` (the app) and `planck-host.exe` (a command-line host for headless machines). The macOS app holds both in `Planck.app/Contents/MacOS/`.
+The Windows installer defaults to all users. Accept the UAC prompt and keep the recommended Planck Host service selected to stream the secure desktop and control elevated apps. The service starts automatically, independently of the Hosting switch. For a client-only PC, uncheck the service. Without administrator rights, choose **Install for me only** in the EXE or use the portable zip. Both installers include `planck-client.exe` (the app) and `planck-host.exe` (a command-line host for headless machines). The macOS app holds both in `Planck.app/Contents/MacOS/`.
 
 ## What it does
 
@@ -70,7 +70,7 @@ The release packages are built by these scripts, which [docs/releasing.md](docs/
 | Script | Output in `dist/` |
 |---|---|
 | `scripts/release-macos.sh --skip-sign` | `planck-<version>-macos-<arch>.dmg`, unsigned |
-| `scripts\bundle-windows.ps1 -Installer` | the Windows zip and installer (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)) |
+| `scripts\bundle-windows.ps1 -Installer` | the Windows zip, EXE and MSI (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) and WiX 5; see [releasing](docs/releasing.md)) |
 | `scripts/bundle-linux.sh` | the Linux tarballs |
 
 The `cmd/spike-*` and `cmd/planck-spike2` programs are Phase 0 experiments, and `cmd/planck-trace` and `cmd/planck-vdd` are developer tools. None of them ship.

@@ -4,6 +4,8 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 
 ## [Unreleased]
 
+- Windows: install for all users with the optional Planck Host service enabled by default for UAC and elevated apps. Choose the EXE for per-user setup, the MSI for managed deployment, or the portable zip.
+
 ## [0.2.1]
 
 - Mouse capture and cursor-jumping fixes: fixed macOS pointer warp handling so synthetic warps are distinguished from real mouse motion and queued events by timestamp, prevented warps from leaking into relative motion or stale UI events, and tightened hidden-cursor warp detection on the host so games that repeatedly re-center the pointer stay locked smoothly.

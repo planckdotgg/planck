@@ -9,6 +9,7 @@ A release is a tag `vX.Y.Z` on `main`. Pushing the tag runs the Release workflow
 | `planck-<v>-macos-arm64.dmg` | `scripts/release-macos.sh --arch arm64` | `macos` |
 | `planck-<v>-macos-amd64.dmg` | `scripts/release-macos.sh --arch amd64` | `macos` |
 | `planck-<v>-windows-x64-setup.exe` | `scripts\bundle-windows.ps1 -Installer` (Inno Setup, `packaging/windows/Planck.iss`) | `windows` |
+| `planck-<v>-windows-x64.msi` | the same script (WiX 5, `packaging/windows/Planck.wxs`) | `windows` |
 | `planck-<v>-windows-x64.zip` | the same script: the portable app folder | `windows` |
 | `planck-<v>-linux-x86_64.tar.gz`, `planck-<v>-linux-aarch64.tar.gz` | `scripts/bundle-linux.sh` | `linux` |
 | `SHA256SUMS.txt` | the `publish` job | `publish` |
@@ -64,7 +65,7 @@ base64 -i codesign.pfx | tr -d '\n' | gh secret set WINDOWS_CERTIFICATE_PFX --re
 gh secret set WINDOWS_CERTIFICATE_PASSWORD --repo planckdotgg/planck
 ```
 
-With both set, `signtool` signs `planck-client.exe`, `planck-host.exe` and the installer, timestamped by DigiCert.
+With both set, `signtool` signs `planck-client.exe`, `planck-host.exe`, the embedded service setup helper and both installers, timestamped by DigiCert.
 
 ### Telemetry: optional
 
@@ -115,7 +116,7 @@ In the browser: **Actions › Release › Run workflow**, with **dry_run** check
 
    Or dispatch the workflow with **dry_run** unchecked: it creates the tag `v<Version>` at the head of the branch you run it on.
 
-6. **Check the release.** It must be the latest release and hold the six files of the table above plus `SHA256SUMS.txt`. `https://planck.gg/api/download?platform=windows` and `?platform=macos` must redirect to the installer and the arm64 DMG (the website keeps the release list for two minutes).
+6. **Check the release.** It must be the latest release and hold the seven files of the table above plus `SHA256SUMS.txt`. `https://planck.gg/api/download?platform=windows` and `?platform=macos` must redirect to the installer and the arm64 DMG (the website keeps the release list for two minutes).
 
 A version with a suffix (`0.2.0-rc.1`) is published as a prerelease and never becomes the latest release.
 
@@ -137,9 +138,19 @@ scripts/bundle-linux.sh                                  # both Linux tarballs, 
 On Windows (PowerShell):
 
 ```powershell
+# With Inno Setup 6 and a .NET 9+ SDK:
+dotnet tool install --global wix --version 5.0.2 --allow-roll-forward
 powershell -ExecutionPolicy Bypass -File scripts\bundle-windows.ps1 -Installer
 ```
 
 `release-macos.sh` uses `create-dmg` when it is installed (`brew install create-dmg`) and plain `hdiutil` otherwise. With a Developer ID identity it notarizes the app and the DMG unless `--skip-notarize` is given, with an App Store Connect key (`APPLE_API_KEY_PATH`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`) or a `notarytool` keychain profile (`PLANCK_NOTARY_PROFILE`). Everything goes to `dist/`, which git ignores.
+
+### Windows deployment
+
+Without `-Installer` the script builds just the portable zip. With it, each of the three outputs gets a local `.sha256` after signing. CI publishes one combined `SHA256SUMS.txt`, not the sidecars.
+
+- The EXE offers all users by default (`/ALLUSERS`, one elevation request). Uncheck the recommended service task or use `/MERGETASKS="!service"` for app-only setup. `/CURRENTUSER` uses `%LOCALAPPDATA%\Programs\Planck` without a service or elevation.
+- MSI installs both programs in `%ProgramFiles%\Planck` for all users (`ALLUSERS=1`). For managed app-only deployment use `msiexec /i planck-<v>-windows-x64.msi ADDLOCAL=App /qn` from an elevated shell. The default features are `App,Service`. Uninstall before switching between machine-wide EXE and MSI.
+- `PlanckHost` runs automatically as LocalSystem with restart recovery. The service owns hosting, including input on elevated windows and capture of the secure desktop. On first setup it copies host settings, keys and pairings from the installing administrator's `%APPDATA%\planck`. MSI only imports the initiating administrator's active console profile, not another user's data during unattended deployment. Keep a backup before upgrading. `%ProgramData%\Planck\host` is restricted to SYSTEM and Administrators and survives uninstall. A legacy `Planck Host` task is retired only after the worker signals readiness. If handover fails, check `host\logs` and the task before retrying.
 
 For an install of your own checkout rather than a release, see [Local development install](../README.md#local-development-install).

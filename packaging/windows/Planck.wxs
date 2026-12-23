@@ -1,0 +1,54 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Planck" Manufacturer="Planck" Version="$(var.AppVersionNumeric)"
+           UpgradeCode="026EE7B9-2E3C-4DED-B0F8-C504014DC068" Scope="perMachine" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Planck is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="INNOINSTALLED">
+      <RegistrySearch Id="InnoSearch" Root="HKLM" Bitness="always64" Type="raw"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{BECD0868-50DC-4CC9-8F60-630048643082}_is1" Name="UninstallString" />
+    </Property>
+    <Launch Condition="Installed OR NOT INNOINSTALLED" Message="Uninstall the Planck EXE package before installing the MSI." />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="PlanckFolder" Name="Planck">
+        <Component Id="Client">
+          <File Source="$(var.SourceDir)\planck-client.exe" KeyPath="yes">
+            <Shortcut Id="PlanckShortcut" Directory="ProgramMenuFolder" Name="Planck" Advertise="yes" WorkingDirectory="PlanckFolder" />
+          </File>
+        </Component>
+        <Component Id="Host">
+          <File Source="$(var.SourceDir)\planck-host.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="License"><File Source="$(var.SourceDir)\LICENSE.txt" /></Component>
+        <Component Id="Notices"><File Source="$(var.SourceDir)\THIRD_PARTY_NOTICES.md" /></Component>
+        <Component Id="MachineInstall">
+          <RegistryValue Root="HKLM" Key="Software\Planck" Name="MSI" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+        <Component Id="HostService">
+          <RegistryValue Root="HKLM" Key="Software\Planck" Name="Service" Type="integer" Value="1" KeyPath="yes" />
+          <ServiceControl Name="PlanckHost" Stop="both" Remove="uninstall" Wait="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="App" Title="Planck" Level="1" AllowAbsent="no">
+      <ComponentRef Id="Client" />
+      <ComponentRef Id="Host" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="Notices" />
+      <ComponentRef Id="MachineInstall" />
+    </Feature>
+    <Feature Id="Service" Title="Planck Host service" Level="1">
+      <ComponentRef Id="HostService" />
+    </Feature>
+    <Binary Id="ServiceSetup" SourceFile="$(var.SourceDir)\..\service-setup.exe" />
+    <CustomAction Id="InstallHost" BinaryRef="ServiceSetup" ExeCommand="install [UserSID]"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RollbackHost" BinaryRef="ServiceSetup" ExeCommand="remove"
+                  Execute="rollback" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RollbackHost" Before="InstallHost" Condition="$HostService=3 AND ?HostService&lt;&gt;3" />
+      <Custom Action="InstallHost" Before="InstallFinalize" Condition="$HostService=3" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

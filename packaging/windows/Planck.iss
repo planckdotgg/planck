@@ -3,11 +3,6 @@
 ; suffix, which VersionInfoVersion refuses), SourceDir (the app folder) and
 ; OutputDir.
 ;
-; It installs for the current user by default, into
-; %LOCALAPPDATA%\Programs\Planck, so it needs no administrator; the first
-; dialog offers an install for all users. It installs no drivers: the
-; virtual audio and display drivers are separate, optional installs.
-
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
@@ -34,7 +29,10 @@ AppUpdatesURL=https://github.com/planckdotgg/planck/releases
 DefaultDirName={autopf}\Planck
 DefaultGroupName=Planck
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
+UsePreviousPrivileges=no
+DisableDirPage=yes
+UsePreviousAppDir=no
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -57,13 +55,15 @@ ShowLanguageDialog=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
+Name: "service"; Description: "Start Planck Host as a system service (recommended for UAC and elevated windows)"; Check: IsAdminInstallMode
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+Source: "{#SourceDir}\..\service-setup.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: IsAdminInstallMode; Tasks: service
 Source: "{#SourceDir}\planck-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\planck-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: ConfigureService
 
 [Icons]
 Name: "{autoprograms}\Planck"; Filename: "{app}\planck-client.exe"
@@ -72,5 +72,50 @@ Name: "{autodesktop}\Planck"; Filename: "{app}\planck-client.exe"; Tasks: deskto
 [Run]
 Filename: "{app}\planck-client.exe"; Description: "{cm:LaunchProgram,Planck}"; Flags: nowait postinstall skipifsilent
 
-; Settings, paired devices and keys stay in %APPDATA%\planck after an
-; uninstall, so a reinstall keeps its pairings.
+[Code]
+function RunHelper(Path, Action: String): Boolean;
+var
+  Status: Integer;
+begin
+  Result := Exec(Path, Action, '', SW_HIDE, ewWaitUntilTerminated, Status) and (Status = 0);
+  Log(Format('PlanckHost %s: %d', [Action, Status]));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if not IsAdminInstallMode then exit;
+  if RegValueExists(HKLM64, 'Software\Planck', 'MSI') then begin
+    Result := 'Uninstall the Planck MSI before installing the all-users EXE.';
+    exit;
+  end;
+  if CompareText(ExpandConstant('{app}'), ExpandConstant('{commonpf64}\Planck')) <> 0 then begin
+    Result := 'All-users installs require the default Program Files folder.';
+    exit;
+  end;
+  if WizardIsTaskSelected('service') or FileExists(ExpandConstant('{app}\service-setup.exe')) then begin
+    ExtractTemporaryFile('service-setup.exe');
+    if not RunHelper(ExpandConstant('{tmp}\service-setup.exe'), 'stop') then
+      Result := 'Could not stop PlanckHost. Check the service and retry.';
+  end;
+end;
+
+procedure ConfigureService;
+begin
+  if not IsAdminInstallMode then exit;
+  if WizardIsTaskSelected('service') then begin
+    if not RunHelper(ExpandConstant('{app}\service-setup.exe'), 'install') then
+      RaiseException('PlanckHost setup failed. Check ProgramData\Planck\host\logs and retry.');
+  end else if FileExists(ExpandConstant('{app}\service-setup.exe')) then begin
+    if not RunHelper(ExpandConstant('{tmp}\service-setup.exe'), 'remove') then
+      RaiseException('Could not remove PlanckHost.');
+    DeleteFile(ExpandConstant('{app}\service-setup.exe'));
+  end;
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+begin
+  if (Step = usUninstall) and IsAdminInstallMode and FileExists(ExpandConstant('{app}\service-setup.exe')) then
+    if not RunHelper(ExpandConstant('{app}\service-setup.exe'), 'remove') then
+      RaiseException('Could not remove PlanckHost. Check the service and retry.');
+end;

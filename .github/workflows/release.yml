@@ -201,8 +201,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
+      - name: Install WiX 5 (windows-2025 includes Inno Setup 6 and WiX 3)
+        run: dotnet tool install --global wix --version 5.0.2 --allow-roll-forward
 
       - name: Write the signing certificate
         env:
@@ -219,12 +219,15 @@ jobs:
             Write-Output "::notice::Dry run: the Windows build is not signed."
           }
 
-      - name: Build the zip and the installer
+      - name: Build the zip and both installers
         env:
           PLANCK_SIGN_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
           PLANCK_OFFICIAL_BUILD: ${{ env.PUBLISH == 'true' && '1' || '' }}
           PLANCK_TELEMETRY_APP_ID: ${{ secrets.PLANCK_TELEMETRY_APP_ID }}
         run: scripts\bundle-windows.ps1 -Installer
+
+      - name: Test machine installs and service opt-out
+        run: scripts\test-windows-installers.ps1
 
       - name: Keep the Windows files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -232,6 +235,7 @@ jobs:
           name: release-windows
           path: |
             dist/*-windows-x64-setup.exe
+            dist/*-windows-x64.msi
             dist/*-windows-x64.zip
           if-no-files-found: error
 
@@ -295,6 +299,7 @@ jobs:
             "planck-$VERSION-macos-arm64.dmg"
             "planck-$VERSION-macos-amd64.dmg"
             "planck-$VERSION-windows-x64-setup.exe"
+            "planck-$VERSION-windows-x64.msi"
             "planck-$VERSION-windows-x64.zip"
             "planck-$VERSION-linux-x86_64.tar.gz"
             "planck-$VERSION-linux-aarch64.tar.gz"
