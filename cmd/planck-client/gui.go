@@ -77,6 +77,13 @@ func runGUI(o options) error {
 	defer b.usageTel.Close(2 * time.Second)
 	b.usageTel.Launched()
 	app = ui.NewApp(b)
+	b.onReconnecting = func(c *session.Client, on bool) {
+		mygo.RunOnMain(func() {
+			if b.current() == c {
+				app.SetReconnecting(on)
+			}
+		})
+	}
 	video.keyframe = b.RequestKeyframe
 	app.OnOverlayChange(video.overlayState)
 	ptr.send, ptr.changed = b.SendInput, app.Notify
@@ -89,6 +96,12 @@ func runGUI(o options) error {
 	fwd := &inputForwarder{send: b.SendInput, video: video.videoSize, picture: video.picture, lock: ptr, sys: sys, local: local, notify: app.Notify,
 		meta: func() windowMeta { return traceWindow(video.win.Load()) }, dock: newDockGuard(newPresentationSys()),
 		fullscreen: func() bool { w := video.win.Load(); return w != nil && !w.IsDestroyed() && w.IsFullScreen() }}
+	fwd.syncInput = func() {
+		if c := b.current(); c != nil {
+			c.SyncInput()
+		}
+	}
+	fwd.captureChanged = app.RefreshCapture
 	defer fwd.dock.release()
 	fwd.btnSys = newButtonSys(ptr.sys, fwd.sideButton)
 	// The UI asks for Ctrl+Alt+Del on the main thread, which fwd runs on.
@@ -114,7 +127,18 @@ func runGUI(o options) error {
 		// starts; the sizes macOS reports until it ends are not final, and
 		// its end sends the final one. It opens windowed. Main thread only.
 		settled := false
+		geometry := func() {
+			b := w.ContentBounds()
+			pw, _ := windowPixels(w)
+			ptr.geometryChanged(b.X, b.Y, float64(pw)/float64(max(1, b.Width)))
+		}
+		w.OnBlur(fwd.suspend)
+		w.OnMinimize(fwd.suspend)
+		resume := func() { fwd.suspended = w.IsMinimized() || !w.IsFocused() }
+		w.OnFocus(resume)
+		w.OnRestore(resume)
 		w.OnResize(func() {
+			geometry()
 			video.resized()
 			if w.IsFullScreen() != settled {
 				return
@@ -126,12 +150,15 @@ func runGUI(o options) error {
 		// resize it sends once settled carries the display, and one on
 		// the same display sends nothing.
 		w.OnMove(func() {
+			geometry()
 			video.storeSize(w)
 			if w.IsFullScreen() == settled {
 				resizer.changed(video.pixelSize())
 			}
 		})
 		fullScreen := func() {
+			fwd.suspend()
+			resume()
 			settled = w.IsFullScreen()
 			video.resized()
 			video.applyDirect()
@@ -149,7 +176,7 @@ func runGUI(o options) error {
 	}
 	app.SetStreamWindow(streamWindowHook{streams})
 	app.SetWindow(fullScreenHook{video.win.Load})
-	app.SetCursor(cursorHook{ptr, sys})
+	app.SetCursor(cursorHook{ptr, sys, fwd})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -246,14 +273,32 @@ type videoView struct {
 type cursorHook struct {
 	l   *pointerLock
 	sys *systemKeys
+	f   *inputForwarder
 }
 
-func (h cursorHook) CursorLocked() bool      { return h.l.locked() }
+func (h cursorHook) CursorLocked() bool { return h.l.locked() }
+
 func (h cursorHook) SetCursorLocked(on bool) { h.l.setLocked(on) }
 
 func (h cursorHook) SetMenuOpen(open bool) {
-	h.sys.setMenuOpen(open)
-	h.l.setMenuOpen(open)
+	h.f.setOverlay(open)
+}
+
+func (h cursorHook) CursorRelative() bool { return h.l.held() == pointerRelative }
+
+func (h cursorHook) CursorPaused() bool {
+	h.l.mu.Lock()
+	defer h.l.mu.Unlock()
+	return h.l.paused && h.l.active && !h.l.menuOpen
+}
+
+func (h cursorHook) CursorBounds() mui.Rect {
+	h.l.mu.Lock()
+	defer h.l.mu.Unlock()
+	if h.l.mode != pointerConfined {
+		return mui.Rect{}
+	}
+	return mui.Rect(h.l.area)
 }
 
 func (h cursorHook) StreamEnded() {
@@ -380,7 +425,8 @@ func (v *videoView) display() defaults.ClientDisplay {
 	return d
 }
 
-func packSize(w, h int) uint64       { return uint64(uint32(w))<<32 | uint64(uint32(h)) }
+func packSize(w, h int) uint64 { return uint64(uint32(w))<<32 | uint64(uint32(h)) }
+
 func unpackSize(s uint64) (int, int) { return int(s >> 32), int(uint32(s)) }
 
 func (v *videoView) videoSize() (fw, fh, dw, dh int) {

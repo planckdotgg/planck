@@ -28,6 +28,8 @@ type rect struct{ X, Y, W, H float32 }
 
 func (r rect) valid() bool { return r.W > 0 && r.H > 0 }
 
+// Native backends additionally report acquired() independently of the
+// warp result: a request can fail, or await compositor confirmation.
 // pointerSys is the system's pointer, addressed in the window's DIPs. Its
 // methods run on the main thread; pointerLock keeps hide and show
 // balanced. In pointerRelative the system reports the mouse's motion to
@@ -117,11 +119,14 @@ type pointerLock struct {
 	// mode, heldArea and hidden are what the system was told, centred
 	// whether a relative hold put the cursor at the picture's centre; dx
 	// and dy the motion not sent yet, under a whole unit.
-	mode     pointerMode
-	heldArea rect
-	hidden   bool
-	centred  bool
-	dx, dy   float64
+	mode             pointerMode
+	heldArea         rect
+	screenX, screenY int
+	scale            float64
+	pending          bool
+	hidden           bool
+	centred          bool
+	dx, dy           float64
 	// warps counts the warps the system made, the last to warpX, warpY;
 	// relMoves the relative moves sent.
 	warps        uint32
@@ -236,7 +241,7 @@ func (l *pointerLock) pictureTarget(over bool) pictureCursor {
 		return cursorLocal
 	}
 	switch {
-	case l.mode == pointerRelative:
+	case l.pending, l.mode == pointerRelative:
 		return cursorLocal
 	case l.mode == pointerConfined:
 	case l.host.Captured, l.paused && !l.host.Visible:
@@ -255,7 +260,7 @@ func (l *pointerLock) pictureTarget(over bool) pictureCursor {
 func (l *pointerLock) locked() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.wanted() && !l.paused
+	return l.wanted() && !l.paused && !l.pending
 }
 
 // setLocked locks the mouse to the stream, or releases it until a click on
@@ -381,7 +386,8 @@ func (l *pointerLock) unsetCursor() {
 // to at.
 func (l *pointerLock) release(at spot) bool {
 	warped := false
-	if l.mode != pointerFree {
+	if l.mode != pointerFree || l.pending {
+		l.pending = false
 		warped = l.sys.free(at)
 		if itrace.On() {
 			w := warped
@@ -390,6 +396,11 @@ func (l *pointerLock) release(at spot) bool {
 		l.counted(warped, at)
 		l.mode = pointerFree
 	}
+	l.reveal()
+	return warped
+}
+
+func (l *pointerLock) reveal() {
 	if l.hidden {
 		l.sys.show()
 		if itrace.On() {
@@ -397,7 +408,6 @@ func (l *pointerLock) release(at spot) bool {
 		}
 		l.hidden = false
 	}
-	return warped
 }
 
 // apply brings the system's pointer to target. Called with mu held.
@@ -406,7 +416,8 @@ func (l *pointerLock) apply() {
 	l.why = ""
 	want := l.target()
 	centre := want == pointerRelative && (l.host.Captured || l.manual)
-	if want == l.mode && (want == pointerFree || l.area == l.heldArea && (!centre || l.centred)) {
+	native, reports := l.sys.(interface{ acquired() bool })
+	if want == l.mode && !l.pending && (want == pointerFree || l.area == l.heldArea && (!centre || l.centred) && (!reports || native.acquired())) {
 		return
 	}
 	from, fresh := l.mode, l.fresh
@@ -436,6 +447,18 @@ func (l *pointerLock) apply() {
 		return
 	}
 	l.lastWarped = l.sys.hold(want, l.area, at)
+	if reports && !native.acquired() {
+		// A Wayland constraint can remain pending until pointer enter. Keep
+		// the request alive, but never hide or forward motion until confirmed.
+		l.mode = pointerFree
+		l.lastWarped = false
+		l.reveal()
+		l.pending = true
+		l.unsetCursor()
+		want = pointerFree
+		return
+	}
+	l.pending = false
 	if itrace.On() {
 		area := areaOf(l.area)
 		warped := l.lastWarped
@@ -541,4 +564,28 @@ func (l *pointerLock) motion(dx, dy float64) {
 // whole is the whole part of v toward zero, as one event carries it.
 func whole(v float64) int16 {
 	return int16(max(min(math.Trunc(v), math.MaxInt16), math.MinInt16))
+}
+
+func (l *pointerLock) geometryChanged(x, y int, scale float64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.screenX != x || l.screenY != y || l.scale != scale {
+		l.screenX, l.screenY, l.scale = x, y, scale
+		l.heldArea = rect{}
+		l.apply()
+	}
+}
+
+type absoluteMotion struct {
+	x, y  int32
+	valid bool
+}
+
+func (d *absoluteMotion) delta(x, y int32) (float64, float64) {
+	old := *d
+	*d = absoluteMotion{x, y, true}
+	if !old.valid {
+		return 0, 0
+	}
+	return float64(x - old.x), float64(y - old.y)
 }

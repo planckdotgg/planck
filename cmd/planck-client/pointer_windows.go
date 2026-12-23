@@ -45,18 +45,21 @@ type winRect struct{ Left, Top, Right, Bottom int32 }
 // hidden and clipped to the picture's centre, and raw input brings the
 // mouse's motion, unaccelerated.
 type winPointer struct {
-	win func() *mygo.Window
-	raw rawMouse
+	win     func() *mygo.Window
+	raw     rawMouse
+	clipped bool
 	// clip and setPos are ClipCursor, nil clearing it, and SetCursorPos.
 	clip   func(r *winRect)
 	setPos func(x, y int32)
 }
 
 func newSystemPointer(win func() *mygo.Window, motion func(dx, dy float64)) pointerSys {
-	return &winPointer{
+	p := &winPointer{}
+	*p = winPointer{
 		win: win, raw: rawMouse{motion: motion},
 		clip: func(r *winRect) {
 			ret, _, err := procClipCursor.Call(uintptr(unsafe.Pointer(r)))
+			p.clipped = r != nil && ret != 0
 			if itrace.On() {
 				rec := pointerSysRec{Call: "clip", Ret: int64(ret)}
 				if r != nil {
@@ -72,7 +75,10 @@ func newSystemPointer(win func() *mygo.Window, motion func(dx, dy float64)) poin
 			}
 		},
 	}
+	return p
 }
+
+func (p *winPointer) acquired() bool { return p.clipped && (!p.raw.on.Load() || p.raw.ready.Load()) }
 
 // winSysErr adds a failed call's error: a BOOL call failed when it
 // returned 0.
@@ -98,13 +104,26 @@ func showCursor(on uintptr) {
 // clip in place, the relative one a pixel wide.
 func (p *winPointer) hold(m pointerMode, area rect, at spot) bool {
 	r := p.screen(area)
+	if r.Right <= r.Left || r.Bottom <= r.Top {
+		p.free(spot{})
+		return false
+	}
 	if m == pointerRelative {
 		cx, cy := (r.Left+r.Right)/2, (r.Top+r.Bottom)/2
 		r = winRect{cx, cy, cx + 1, cy + 1}
 		p.raw.start()
+		if !p.raw.ready.Load() {
+			p.free(spot{})
+			return false
+		}
+		p.raw.epoch.Add(1)
 	}
 	p.raw.on.Store(m == pointerRelative)
 	p.clip(&r)
+	if !p.clipped {
+		p.free(spot{})
+		return false
+	}
 	p.warp(at)
 	return at.set
 }
@@ -131,7 +150,9 @@ func (p *winPointer) screen(a rect) winRect {
 		return winRect{}
 	}
 	var o winPoint
-	procClientToScreen.Call(w.NativeHandle(), uintptr(unsafe.Pointer(&o)))
+	if ok, _, _ := procClientToScreen.Call(w.NativeHandle(), uintptr(unsafe.Pointer(&o))); ok == 0 {
+		return winRect{}
+	}
 	scale := float32(1)
 	if cw, _ := w.ContentSize(); cw > 0 {
 		pw, _ := windowPixels(w)
@@ -146,15 +167,31 @@ func (p *winPointer) screen(a rect) winRect {
 // build on: its motion while on is set, and the side buttons, which the
 // window hears as Back and Forward alone, to buttons if set before start.
 type rawMouse struct {
-	once    sync.Once
-	on      atomic.Bool
-	motion  func(dx, dy float64)
-	buttons func(b input.Button, down bool)
+	once      sync.Once
+	ready     atomic.Bool
+	epoch     atomic.Uint64
+	lastEpoch uint64
+	abs       absoluteMotion
+	on        atomic.Bool
+	motion    func(dx, dy float64)
+	buttons   func(b input.Button, down bool)
 }
 
-func (r *rawMouse) start() { r.once.Do(func() { go r.run() }) }
+func (r *rawMouse) start() {
+	r.once.Do(func() {
+		started := make(chan struct{})
+		go r.run(started)
+		<-started
+	})
+}
 
-func (r *rawMouse) run() {
+func (r *rawMouse) run(started chan struct{}) {
+	defer func() {
+		r.ready.Store(false)
+		if started != nil {
+			close(started)
+		}
+	}()
 	runtime.LockOSThread()
 	class, _ := syscall.UTF16PtrFromString("PlanckRawMouse")
 	wc := struct {
@@ -180,6 +217,9 @@ func (r *rawMouse) run() {
 	if ok, _, _ := procRegisterRawInputDevices.Call(uintptr(unsafe.Pointer(&dev)), 1, unsafe.Sizeof(dev)); ok == 0 {
 		return
 	}
+	r.ready.Store(true)
+	close(started)
+	started = nil
 	var msg [48]byte
 	for {
 		if got, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0); int32(got) <= 0 {
@@ -205,7 +245,17 @@ func (r *rawMouse) wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 // report passes on a RAWMOUSE: its motion, while on, before its side
 // buttons, which a frame may send before this thread is back.
 func (r *rawMouse) report(m []byte, on bool) {
-	if dx, dy, ok := rawMotion(m); ok && on {
+	if on && *(*uint16)(unsafe.Pointer(&m[0]))&mouseMoveAbs != 0 {
+		if epoch := r.epoch.Load(); epoch != r.lastEpoch {
+			r.lastEpoch = epoch
+			r.abs.valid = false
+		}
+		dx, dy := r.abs.delta(*(*int32)(unsafe.Pointer(&m[12])), *(*int32)(unsafe.Pointer(&m[16])))
+		if dx != 0 || dy != 0 {
+			r.motion(dx, dy)
+		}
+	} else if dx, dy, ok := rawMotion(m); ok && on {
+		r.abs.valid = false
 		r.motion(dx, dy)
 	}
 	if r.buttons != nil {

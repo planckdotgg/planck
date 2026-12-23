@@ -22,6 +22,7 @@ type keyTap interface {
 type tapEvent struct {
 	// usage is the key's HID usage, 0 for a key the host has none for.
 	usage uint16
+	altGr bool
 	down  bool
 	// chord is the Ctrl, Alt and Shift the OS holds, which tell the
 	// overlay's keys, even ones pressed before the capture began.
@@ -61,6 +62,7 @@ type systemKeys struct {
 	problem string
 	running bool
 	held    input.Held
+	blocked [256]bool
 }
 
 func newSystemKeys(tap keyTap, send func(input.Event), logf func(string, ...any)) *systemKeys {
@@ -81,7 +83,7 @@ func (s *systemKeys) setEnabled(on bool) {
 func (s *systemKeys) setMenuOpen(open bool) { s.set(&s.menuOpen, open) }
 
 // streamEnded stops the capture as the stream's view goes.
-func (s *systemKeys) streamEnded() { s.set(&s.streaming, false) }
+func (s *systemKeys) streamEnded() { s.set(&s.streaming, false); s.block(nil) }
 
 // frame takes whether the stream's window has the focus, once a frame of
 // the stream view, and reports whether the hook has the keyboard.
@@ -177,9 +179,13 @@ func (s *systemKeys) event(e tapEvent) bool {
 	if !s.running || e.usage == 0 || e.usage > 0xff {
 		return false
 	}
+	if s.blocked[e.usage] {
+		s.blocked[e.usage] = e.down
+		return false
+	}
 	was := s.held.KeyDown(e.usage)
 	// The OS's chord lacks Cmd and the Windows key; the hook sent them.
-	if e.down && !was && s.local.has(e.chord|guiModifier(s.held.Modifiers()), e.usage) {
+	if !e.altGr && e.down && !was && s.local.has(e.chord|guiModifier(s.held.Modifiers()), e.usage) {
 		return false
 	}
 	if e.down == was {
@@ -217,4 +223,15 @@ func modifierBit(usage uint16) uint8 {
 		return 1 << (usage - input.KeyLeftControl)
 	}
 	return 0
+}
+
+func (s *systemKeys) block(codes []mui.KeyCode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.blocked = [256]bool{}
+	for _, k := range codes {
+		if uint16(k) < 256 {
+			s.blocked[k] = true
+		}
+	}
 }

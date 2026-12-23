@@ -20,6 +20,11 @@ import (
 // pointer over it, into input events for the host. It runs in the view's
 // build, on the main thread.
 type inputForwarder struct {
+	syncInput, captureChanged func()
+	overlay, suspended        bool
+	blocked                   []mui.KeyCode
+	physical                  func() []mui.KeyCode
+
 	send func(input.Event)
 	// picture draws the frames in the view, where the surface has the UI
 	// draw them (Linux picture mode); nil draws nothing.
@@ -159,6 +164,8 @@ func (f *inputForwarder) view() {
 	f.noCursor = mui.NewSignal(false)
 	el := mui.Box().Label("Stream").Style(s.Width(s.Fill), s.Height(s.Fill), s.When(f.noCursor, s.Cursor(s.CursorNone)))
 	f.live.Store(true)
+	f.physical = func() []mui.KeyCode { return mui.Untrack(c.CodesDown) }
+	mui.OnCleanup(func() { f.physical = nil; f.noCursor = nil })
 	mui.OnFrame(func(mui.Frame) bool {
 		f.step(c, el)
 		return true
@@ -195,7 +202,7 @@ func (f *inputForwarder) step(c *mui.Context, el mui.Element) {
 		f.btnSys.start()
 		f.btnStarted = true
 	}
-	active := c.WindowActive().Peek()
+	active := c.WindowActive().Peek() && !f.suspended
 	f.keysFrame(mui.Untrack(c.CodesDown), mui.Untrack(c.KeysDown), active)
 	x, y, over := f.px, f.py, f.pOver
 	rawX, rawY, rawOver := x, y, over
@@ -210,7 +217,7 @@ func (f *inputForwarder) step(c *mui.Context, el mui.Element) {
 		pic.X, pic.Y = pic.X+b.X, pic.Y+b.Y
 		f.lock.setFullScreen(f.fullscreen != nil && f.fullscreen())
 		f.lock.frame(active, pic)
-		relative = f.lock.held() == pointerRelative
+		relative = f.owner(active) == gameRelative
 		x, y, over = f.warped(x, y, over, b.X, b.Y)
 		if moves := f.lock.relativeMoves(); f.relative && !relative || moves != f.relMoves {
 			f.over = false
@@ -221,6 +228,17 @@ func (f *inputForwarder) step(c *mui.Context, el mui.Element) {
 		noCursor = f.lock.pictureCursor(onPic) != cursorLocal
 	}
 	f.noCursor.Set(noCursor)
+	if f.captureChanged != nil {
+		f.captureChanged()
+	}
+	if !active {
+		f.buttonsFrame(false, false, false, framePointer{})
+		f.dock.release()
+		f.over = false
+	}
+	if f.owner(active) < gameAbsolute {
+		return
+	}
 	f.dock.sync(active, f.lock != nil && f.lock.held() != pointerFree)
 	in := relative
 	var at framePointer
@@ -232,6 +250,12 @@ func (f *inputForwarder) step(c *mui.Context, el mui.Element) {
 	reaches := over && hovered && x >= 0 && y >= 0 && x <= b.W && y <= b.H
 	held := f.buttons
 	f.buttonsFrame(active, active && (relative || in && reaches), !relative, at)
+	if !relative && f.owner(active) == gameRelative {
+		if f.captureChanged != nil {
+			f.captureChanged()
+		}
+		return
+	}
 	sent := false
 	if at.ok && (in || held|f.buttons != 0) {
 		sent = f.moveAbs(at.x, at.y)
@@ -308,6 +332,9 @@ func (f *inputForwarder) moveAbs(x, y uint16) bool {
 // system taking the press, lets go of every button: MyGo gives one release
 // of the lot.
 func (f *inputForwarder) observe(ev mui.InputEvent) {
+	if f.owner(true) < gameAbsolute {
+		return
+	}
 	if ev.Kind != mui.InputPointerDown && ev.Kind != mui.InputPointerUp {
 		return
 	}
@@ -435,6 +462,8 @@ func (f *inputForwarder) edgeAt(e buttonEdge, abs bool, at framePointer) {
 // none, and every warp so far, seen by a frame or not, is the old
 // picture's.
 func (f *inputForwarder) streamEnded() {
+	f.suspended, f.overlay = false, false
+	f.blocked = nil
 	f.live.Store(false)
 	f.dock.release()
 	f.edgeMu.Lock()
@@ -471,7 +500,10 @@ func wheelDIPs() float32 {
 // pointer is held relative; a touchpad's finer scrolling adds up to whole
 // units.
 func (f *inputForwarder) scroll(px, py, dx, dy float32) bool {
-	if f.lock == nil || f.lock.held() != pointerRelative {
+	if f.owner(true) < gameAbsolute {
+		return false
+	}
+	if f.owner(true) != gameRelative {
 		fw, fh, dw, dh := f.videoSize()
 		if f.bw <= 0 || f.bh <= 0 || !onPicture(px, py, f.bw, f.bh, fw, fh, dw, dh) {
 			if itrace.On() {
@@ -566,12 +598,23 @@ func (f *inputForwarder) sendButton(b input.Button, pressed bool) {
 // has the keyboard, or the window does not, the keys sent so far go up,
 // and the hook sends every key until it lets go.
 func (f *inputForwarder) keysFrame(codes []mui.KeyCode, keys []mui.Key, active bool) {
-	if f.sys != nil && f.sys.frame(active) || !active {
+	owner := f.owner(active)
+	if owner == localOverlay {
+		f.blocked = append(f.blocked[:0], codes...)
+	} else if owner >= gameAbsolute {
+		f.blocked = slices.DeleteFunc(f.blocked, func(k mui.KeyCode) bool { return !slices.Contains(codes, k) })
+	}
+	if f.sys != nil && !f.sys.capturing() && owner >= gameAbsolute {
+		f.sys.block(f.blocked)
+	}
+	if f.sys != nil && f.sys.frame(owner >= gameAbsolute) || owner < gameAbsolute {
 		codes, keys = nil, nil
 	}
 	f.held = f.held[:0]
 	for _, c := range codes {
-		f.held = append(f.held, uint16(c))
+		if !slices.Contains(f.blocked, c) {
+			f.held = append(f.held, uint16(c))
+		}
 	}
 	f.keyboard(f.held, keys)
 }
@@ -595,13 +638,14 @@ func (f *inputForwarder) keyboard(held []uint16, keys []mui.Key) {
 		}
 	}
 	chord := chordModifiers(mods)
-	layoutLocal := slices.ContainsFunc(keys, func(k mui.Key) bool {
+	windowsAltGr := runtime.GOOS == "windows" && altGr(mods)
+	layoutLocal := !windowsAltGr && slices.ContainsFunc(keys, func(k mui.Key) bool {
 		u, ok := hidUsage[k]
 		return ok && !slices.Contains(f.named, k) && f.local.has(chord, u)
 	})
 	f.named = append(f.named[:0], keys...)
 	local := func(u uint16) bool {
-		if f.local.has(chord, u) {
+		if !windowsAltGr && f.local.has(chord, u) {
 			return true
 		}
 		was := layoutLocal
@@ -641,3 +685,78 @@ func (f *inputForwarder) key(usage uint16, pressed bool, mods uint8) {
 }
 
 var hidUsage = ui.HIDUsage
+
+type inputOwner uint8
+
+const (
+	suspended inputOwner = iota
+	localOverlay
+	gameAbsolute
+	gameRelative
+)
+
+func (f *inputForwarder) owner(active bool) inputOwner {
+	switch {
+	case !active || f.suspended:
+		return suspended
+	case f.overlay:
+		return localOverlay
+	case f.lock != nil && f.lock.held() == pointerRelative:
+		return gameRelative
+	default:
+		return gameAbsolute
+	}
+}
+
+func (f *inputForwarder) releaseInput() {
+	if f.sys != nil {
+		f.sys.frame(false)
+	}
+	f.keyboard(nil, nil)
+	f.edgeMu.Lock()
+	f.edges = f.edges[:0]
+	f.edgeMu.Unlock()
+	f.sideIn.Store(false)
+	f.releaseButtons(func(input.Button) bool { return true })
+	f.over = false
+	f.wx, f.wy = 0, 0
+	if f.syncInput != nil {
+		f.syncInput()
+	}
+	f.dock.release()
+	if f.lock != nil {
+		f.lock.pictureCursor(false)
+	}
+	if f.noCursor != nil {
+		f.noCursor.Set(false)
+	}
+}
+
+func (f *inputForwarder) setOverlay(open bool) {
+	if f.overlay == open {
+		return
+	}
+	f.overlay = open
+	if f.physical != nil {
+		f.blocked = append(f.blocked[:0], f.physical()...)
+	}
+	if f.lock != nil {
+		f.lock.setMenuOpen(open)
+	}
+	if open {
+		f.releaseInput()
+	}
+}
+
+func (f *inputForwarder) suspend() {
+	f.suspended = true
+	if f.lock != nil {
+		f.lock.frame(false, rect{})
+	}
+	f.releaseInput()
+}
+
+func altGr(mods uint8) bool {
+	const pair = input.ModRightAlt | input.ModLeftControl
+	return mods&pair == pair
+}

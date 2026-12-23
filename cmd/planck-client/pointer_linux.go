@@ -3,6 +3,7 @@
 package main
 
 import (
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/egoist/mygo"
@@ -13,8 +14,10 @@ import (
 // barriers with XInput 2 raw motion. The cursor hides with GDK's blank
 // cursor on the widget MyGo draws in, which wins over MyGo's own.
 type linuxPointer struct {
-	win    func() *mygo.Window
-	motion func(dx, dy float64)
+	ok         bool
+	constraint *atomic.Bool
+	win        func() *mygo.Window
+	motion     func(dx, dy float64)
 }
 
 func newSystemPointer(win func() *mygo.Window, motion func(dx, dy float64)) pointerSys {
@@ -51,16 +54,25 @@ func (p *linuxPointer) show() {
 // hold and free warp on X11; on Wayland the place goes as a lock's
 // cursor hint, which the compositor may ignore, so it is no warp.
 func (p *linuxPointer) hold(m pointerMode, area rect, at spot) bool {
+	p.ok = false
+	p.constraint = nil
 	s := p.seat()
 	if s == nil {
 		return false
 	}
-	s.relOn.Store(m == pointerRelative)
 	if s.x != nil {
 		s.x.hold(m, area, at)
-		return at.set
+		p.ok = len(s.x.barriers) == 4
+		if !p.ok {
+			s.x.free()
+		}
+		s.relOn.Store(p.ok && m == pointerRelative)
+		return p.ok && at.set
 	}
 	s.waylandHold(m, area, at)
+	p.ok = s.held != 0
+	p.constraint = s.constraintActive
+	s.relOn.Store(p.ok && m == pointerRelative)
 	return false
 }
 
@@ -90,3 +102,5 @@ func blankCursor() uintptr {
 	}
 	return blank
 }
+
+func (p *linuxPointer) acquired() bool { return p.ok && (p.constraint == nil || p.constraint.Load()) }

@@ -58,10 +58,11 @@ type backend struct {
 	// PreferLAN.
 	routeConfig session.RouteConfig
 	// overrides are the command line's, over the stored ones.
-	overrides defaults.UserOverrides
-	viewSize  func() (w, h int)
-	display   func() defaults.ClientDisplay
-	onCursor  func(wire.CursorState)
+	overrides      defaults.UserOverrides
+	viewSize       func() (w, h int)
+	display        func() defaults.ClientDisplay
+	onCursor       func(wire.CursorState)
+	onReconnecting func(*session.Client, bool)
 	// onCursorShape hears the host's cursor image; nil does not ask for it.
 	onCursorShape func(wire.CursorShape)
 	// onSystemKeys hears immersive mode turned on or off.
@@ -706,7 +707,11 @@ func (b *backend) dialNew(ctx context.Context, t session.Target, pin string, s u
 	if id := s.MicDevice; id != "" {
 		cfg.OpenMic = func() (audio.MicCapturer, error) { return audio.NewMicCapturerOn(id) }
 	}
-	c, err := session.NewClient(cfg)
+	var c *session.Client
+	if b.onReconnecting != nil {
+		cfg.OnReconnecting = func(on bool) { b.onReconnecting(c, on) }
+	}
+	c, err = session.NewClient(cfg)
 	if err != nil {
 		return err
 	}

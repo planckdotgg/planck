@@ -111,14 +111,20 @@ func traceCG(rec pointerSysRec, cgErr int32) {
 	}
 }
 
-func associate(connected uint32) {
-	traceCG(pointerSysRec{Call: "associate", Mode: [...]string{"dissociate", "associate"}[connected]}, cgAssociateMouseAndPosition(connected))
+func associate(connected uint32) bool {
+	ret := cgAssociateMouseAndPosition(connected)
+	traceCG(pointerSysRec{Call: "associate", Mode: [...]string{"dissociate", "associate"}[connected]}, ret)
+	return ret == 0
 }
 
 // hold takes the mode before it warps: relative mode dissociates first,
 // and its warp is not associated again; free associates before its warp.
 func (p *macPointer) hold(m pointerMode, area rect, at spot) bool {
 	p.watch()
+	if p.monitor == 0 {
+		p.mode = pointerFree
+		return false
+	}
 	x, y := p.origin()
 	p.area = rect{X: x + area.X, Y: y + area.Y, W: area.W, H: area.H}
 	if p.mode != pointerRelative {
@@ -126,7 +132,10 @@ func (p *macPointer) hold(m pointerMode, area rect, at spot) bool {
 	}
 	p.mode = m
 	if m == pointerRelative {
-		associate(0)
+		if !associate(0) {
+			p.mode = pointerFree
+			return false
+		}
 	}
 	warped := at.set && p.warpGlobal(float64(x+at.x), float64(y+at.y))
 	if m != pointerRelative && !at.set {
@@ -246,3 +255,5 @@ func (p *macPointer) relativeEvent(dx, dy float64, at cgPoint, known bool, stamp
 func clampInto(v float64, lo, n float32) float64 {
 	return min(max(v, float64(lo)), float64(lo+n)-1)
 }
+
+func (p *macPointer) acquired() bool { return p.mode != pointerFree }

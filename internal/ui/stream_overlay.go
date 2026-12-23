@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -60,9 +61,11 @@ var easeOverlay = mui.CubicBezier(0.16, 1, 0.3, 1)
 // applies change it and then move it on (App.ovlStep); the view's
 // bindings read it after App.ovlTracks.
 type overlay struct {
-	hidden   bool
-	toast    toast
-	tipUntil time.Time
+	relative, paused, reconnecting, fileDrop bool
+	clip                                     mui.Rect
+	hidden                                   bool
+	toast                                    toast
+	tipUntil                                 time.Time
 	// cursorLocked is whether the mouse lock was on when last asked, and
 	// cursorTold whether this stream's toast said how to release it.
 	cursorLocked, cursorTold bool
@@ -181,7 +184,13 @@ func btnBounds(vw, vh float32) mui.Rect {
 // floatAt is where the button floats at rest: at btnAt, held inside the
 // view.
 func (o *overlay) floatAt() mui.Point {
-	return clampPoint(o.btnAt.resolve(o.vw, o.vh, btnSize, btnSize), btnBounds(o.vw, o.vh))
+	b := btnBounds(o.vw, o.vh)
+	if o.clip.W > 0 {
+		b = btnBounds(o.clip.W, o.clip.H)
+		b.X += o.clip.X
+		b.Y += o.clip.Y
+	}
+	return clampPoint(o.btnAt.resolve(o.vw, o.vh, btnSize, btnSize), b)
 }
 
 // layout is what the next stream starts from. It depends on nothing the
@@ -275,6 +284,14 @@ func (o *overlay) snap(p mui.Point) mui.Point {
 // dockGeom is where the docked tab, its hit zone and the popped-out button
 // are in the view.
 func (o *overlay) dockGeom() (tab, hit, out mui.Rect) {
+	if r := o.clip; r.W > 0 {
+		tab, hit, out = dockRects(o.dock, o.dockFrac, r.W, r.H)
+		for _, b := range []*mui.Rect{&tab, &hit, &out} {
+			b.X += r.X
+			b.Y += r.Y
+		}
+		return
+	}
 	return dockRects(o.dock, o.dockFrac, o.vw, o.vh)
 }
 
@@ -397,9 +414,14 @@ func (a *App) ovlStep() {
 		a.ovlRev.Set(a.ovlRev.Peek() + 1)
 	}()
 	a.toastWake(now, wake)
+	if o.reconnecting || o.fileDrop {
+		a.noteMenu(true)
+		a.noteOverlay(true, nil)
+		return
+	}
 	if o.hidden {
 		a.noteMenu(false)
-		a.noteOverlay(!o.toast.at.IsZero() && now.Before(o.toast.at.Add(toastIn+toastHold+toastOut)), nil)
+		a.noteOverlay(o.paused || !o.toast.at.IsZero() && now.Before(o.toast.at.Add(toastIn+toastHold+toastOut)), nil)
 		return
 	}
 	menu := o.menuOpen.Peek()
@@ -481,7 +503,11 @@ func (a *App) ovlStep() {
 		}
 	}
 	a.noteMenu(menu)
-	a.noteOverlay(true, a.rest(now))
+	if o.paused {
+		a.noteOverlay(true, nil)
+	} else {
+		a.noteOverlay(true, a.rest(now))
+	}
 	if l := o.layout(); l != o.saved && !o.moving(now) {
 		o.saved = l
 		if err := a.backend.SaveOverlayLayout(l); err != nil {
@@ -535,6 +561,8 @@ func (a *App) overlayView(well mui.Element) {
 			a.ovlC = nil
 		}
 	})
+	// CodesDown only tracks events after its first read.
+	mui.Untrack(c.CodesDown)
 	a.overlayShortcuts()
 	well.OnPointerMove(func(x, y float32) {
 		if x != o.px || y != o.py || !o.pointerOver {
@@ -569,7 +597,10 @@ func (a *App) overlayView(well mui.Element) {
 	shownNow := func(fn func(o *overlay, now time.Time) bool) func() bool {
 		return func() bool { o := a.ovlTracks(); return !o.hidden && fn(o, c.Now()) }
 	}
-	mui.Box().PassThrough(true).Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0)).Children(func() {
+	mui.Box().PassThrough(true).IgnoreInput(func() bool {
+		o := a.ovlTracks()
+		return o.reconnecting || o.fileDrop || o.relative && !o.menuOpen.Get()
+	}).Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0)).Children(func() {
 		mui.Show(shownNow(func(o *overlay, _ time.Time) bool { return o.metrics.shown }), func() { a.metricsView() })
 		mui.Show(shownNow(func(o *overlay, _ time.Time) bool { return o.dock != DockNone }), a.hitZone)
 		mui.Show(shownNow(func(o *overlay, now time.Time) bool { return o.dock != DockNone && !o.popped && !o.morph.active(now) }), a.dockTab)
@@ -589,7 +620,31 @@ func (a *App) overlayView(well mui.Element) {
 		mui.Show(func() bool { return a.ovlTracks().bubbleShown(c.Now()) }, a.streamMenu)
 	})
 	a.toastView()
+	a.inputStatus()
 	a.ovlStep()
+}
+
+func (a *App) inputStatus() {
+	mui.Show(func() bool { o := a.ovlTracks(); return o.paused || o.reconnecting }, func() {
+		mui.Row().PassThrough(true).Style(style.Position(style.Absolute), style.Left(0), style.Right(0), style.Top(26), style.Justify(style.Center)).Children(func() {
+			mui.Row().IgnoreInput(func() bool { return !a.ovlTracks().reconnecting }).Style(tipLook(), style.Radius(theme.RadiusPill), style.Align(style.Center), style.Gap(theme.Space3), style.PaddingX(16), style.Height(44)).Children(func() {
+				mui.Image(theme.Mark).Style(style.Width(10), style.Height(15))
+				mui.Text(func() string {
+					if a.ovlTracks().reconnecting {
+						return "Reconnecting…"
+					}
+					return "Cursor released"
+				}).Style(style.Font(theme.FontUI), style.TextColor(theme.RoleText), style.FontSize(theme.TextBody))
+				mui.DynamicOn(func() bool { return a.ovlTracks().reconnecting }, func(on bool) {
+					if on {
+						mui.Button("Disconnect").OnClick(a.disconnect)
+					} else {
+						mui.Text("Click stream to resume").Style(style.Font(theme.FontUI), style.TextColor(theme.RoleText2), style.FontSize(theme.TextCaption+1))
+					}
+				})
+			})
+		})
+	})
 }
 
 // hitZone takes a press on the docked tab, which pops the button out with
@@ -889,7 +944,7 @@ func (a *App) toastView() {
 	t := func() toast { return a.ovlTracks().toast }
 	due := func() bool {
 		tt := t()
-		return !tt.at.IsZero() && c.Now().Sub(tt.at) < toastIn+toastHold+toastOut
+		return !a.ovl.paused && !a.ovl.reconnecting && !tt.at.IsZero() && c.Now().Sub(tt.at) < toastIn+toastHold+toastOut
 	}
 	mui.Show(due, func() {
 		opacity := func() float32 {
@@ -920,6 +975,8 @@ func (a *App) toastView() {
 				mui.Box().Style(style.Width(1), style.Height(16), style.Background(theme.RoleText.Alpha(0.12)))
 				mui.Text(func() string { return t().title }).Style(style.Font(theme.FontUI), style.FontSize(theme.TextBody), style.FontWeight(500),
 					style.TextColor(theme.RoleText), style.SingleLine(true))
+				menuKey := func() string { return a.keyLabel(HotkeyStreamMenu) }
+				mui.Show(func() bool { return t().key == HotkeyCursorLock && t().title == "Cursor locked" && menuKey() != "" }, func() { badge(menuKey); note(func() string { return "for menu" }) })
 				note(func() string {
 					if !keyed() {
 						return ""
@@ -975,6 +1032,15 @@ func (a *App) overlayShortcuts() {
 			fn := a.streamAction(h.Action)
 			if mods, key, ok := muiChord(h.Chord); ok && fn != nil && !h.Global {
 				mui.Shortcut(mods, key, func() {
+					if a.goos == "windows" && mods&(mui.Ctrl|mui.Alt) == mui.Ctrl|mui.Alt {
+						codes := mui.Untrack(a.ovlC.CodesDown)
+						if slices.Contains(codes, mui.CodeAltRight) && slices.Contains(codes, mui.CodeControlLeft) {
+							return
+						}
+					}
+					if (a.ovl.reconnecting || a.ovl.fileDrop) && h.Action != HotkeyDisconnect {
+						return
+					}
 					fn()
 					a.ovlStep()
 				})
@@ -1053,9 +1119,12 @@ func (a *App) toggleCursorLock() {
 	}
 	on := !a.cursor.CursorLocked()
 	a.cursor.SetCursorLocked(on)
+	if on && !a.cursor.CursorLocked() {
+		return
+	}
 	a.ovl.cursorLocked, a.ovl.cursorTold = on, true
 	if on {
-		a.showToast(toast{title: "Cursor locked", lead: "press", key: HotkeyCursorLock, tail: "to release"})
+		a.showToast(toast{title: "Cursor locked", key: HotkeyCursorLock, tail: "to release"})
 	} else {
 		a.showToast(toast{title: "Cursor released", key: HotkeyCursorLock, tail: "or click the stream to lock"})
 	}
@@ -1067,7 +1136,8 @@ func (a *App) toggleCursorLock() {
 // window left full screen. It reports whether the overlay changed.
 func (a *App) pollHooks() bool {
 	a.watchStreamFullscreen()
-	return a.watchCursorLock() || a.watchSystemKeys()
+	changed := a.watchCapture()
+	return a.watchCursorLock() || a.watchSystemKeys() || changed
 }
 
 // watchCursorLock says, the first time a stream's game locks the mouse,
@@ -1081,7 +1151,7 @@ func (a *App) watchCursorLock() bool {
 	told := false
 	if on && !o.cursorLocked && !o.cursorTold {
 		o.cursorTold, told = true, true
-		a.showToast(toast{title: "Cursor locked", lead: "press", key: HotkeyCursorLock, tail: "to release"})
+		a.showToast(toast{title: "Cursor locked", key: HotkeyCursorLock, tail: "to release"})
 	}
 	changed := on != o.cursorLocked
 	o.cursorLocked = on
@@ -1109,6 +1179,7 @@ func (a *App) watchSystemKeys() bool {
 func (a *App) noteMenu(open bool) {
 	if a.cursor != nil {
 		a.cursor.SetMenuOpen(open)
+		a.watchCapture()
 	}
 }
 
@@ -1143,3 +1214,36 @@ func (a *App) noteOverlay(shown bool, rest *OverlayRest) {
 		cb(OverlayState{Shown: shown, Rest: rest})
 	}
 }
+
+// RefreshCapture updates hit testing in the same frame as a native hold.
+func (a *App) RefreshCapture() {
+	if a.watchCapture() {
+		a.ovlStep()
+	}
+}
+
+func (a *App) watchCapture() bool {
+	o := &a.ovl
+	c, ok := a.cursor.(interface {
+		CursorRelative() bool
+		CursorPaused() bool
+		CursorBounds() mui.Rect
+	})
+	if !ok {
+		return false
+	}
+	relative, paused, clip := c.CursorRelative(), c.CursorPaused(), c.CursorBounds()
+	if relative == o.relative && paused == o.paused && clip == o.clip {
+		return false
+	}
+	if paused || o.paused {
+		o.toast = toast{}
+	}
+	o.relative, o.paused, o.clip = relative, paused, clip
+	return true
+}
+
+// SetReconnecting takes ownership on the stream window's UI thread.
+func (a *App) SetReconnecting(on bool) { a.ovl.reconnecting = on; a.ovlStep() }
+
+func (a *App) SetFileDropActive(on bool) { a.ovl.fileDrop = on; a.ovlStep() }

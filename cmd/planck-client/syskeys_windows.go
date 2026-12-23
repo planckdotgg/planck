@@ -146,6 +146,11 @@ func (h *winHook) handle(kb *kbdLLHook) bool {
 		return false
 	}
 	e, ok := winTapEvent(kb, asyncChord())
+	if e.chord&(mui.Ctrl|mui.Alt) == mui.Ctrl|mui.Alt {
+		ctrl, _, _ := procGetAsyncKeyState.Call(0xa2)
+		alt, _, _ := procGetAsyncKeyState.Call(0xa5)
+		e.altGr = ctrl&alt&0x8000 != 0
+	}
 	return ok && h.on(e)
 }
 

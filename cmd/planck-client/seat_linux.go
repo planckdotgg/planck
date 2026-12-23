@@ -32,8 +32,10 @@ type seat struct {
 	relative                              wl.Proxy
 	// held is the constraint while one holds the pointer; inhibitor the
 	// shortcuts inhibitor while the tap runs.
-	held, inhibitor wl.Proxy
-	lockedPointer   bool
+	held, inhibitor  wl.Proxy
+	lockedPointer    bool
+	constraintActive *atomic.Bool
+	constraintArea   rect
 	// mods is the keyboard's depressed modifiers, as xkb's standard
 	// indices number them.
 	mods atomic.Uint32
@@ -163,7 +165,7 @@ func (s *seat) openWayland() error {
 		s.pointer.Listen(s.pointerEvent)
 		if s.relManager != 0 {
 			s.relative = s.relManager.Marshal(wl.RelativeGetPointer, wl.ZwpRelativePointerV1, 1, 0, uintptr(s.pointer))
-			s.relative.Listen(func(op uint32, e wl.Event) {
+			if err := s.relative.Listen(func(op uint32, e wl.Event) {
 				if op != 0 || !s.relOn.Load() {
 					return
 				}
@@ -171,7 +173,10 @@ func (s *seat) openWayland() error {
 				if f := s.motion.Load(); f != nil {
 					(*f)(e.Fixed(4), e.Fixed(5))
 				}
-			})
+			}); err != nil {
+				s.relative.Destroy(0)
+				s.relative = 0
+			}
 		}
 	}
 	if caps.Load()&2 != 0 {
@@ -227,24 +232,44 @@ func (s *seat) surfaceRect(r rect) (x, y, w, h int) {
 // client cannot warp the pointer on Wayland, so at goes as the old lock's
 // hint, before it goes; a new lock takes the picture's centre as its own.
 func (s *seat) waylandHold(m pointerMode, area rect, at spot) {
+	if s.held != 0 && s.lockedPointer == (m == pointerRelative) && s.constraintArea == area {
+		return
+	}
 	s.waylandHint(at)
 	s.waylandFree()
-	if s.constraints == 0 || s.pointer == 0 {
+	if s.constraints == 0 || s.pointer == 0 || m == pointerRelative && s.relative == 0 || m == pointerConfined && s.compositor == 0 {
 		return
 	}
 	surf := s.native.WLSurface
 	x, y, w, h := s.surfaceRect(area)
 	if m == pointerRelative {
 		s.held = s.constraints.Marshal(wl.ConstraintsLockPointer, wl.ZwpLockedPointerV1, 1, 0, surf, uintptr(s.pointer), 0, wl.LifetimePersistent)
+		if s.held == 0 {
+			return
+		}
 		s.held.Marshal(wl.LockedSetCursorHint, nil, 0, wl.Fixed(float64(x+w/2)), wl.Fixed(float64(y+h/2)))
 		s.lockedPointer = true
 	} else {
 		region := s.compositor.Marshal(wl.CompositorCreateRegion, wl.Core("wl_region"), s.compositor.Version(), 0)
+		if region == 0 {
+			return
+		}
 		region.Marshal(wl.RegionAdd, nil, 0, wl.Int(x), wl.Int(y), wl.Int(w), wl.Int(h))
 		s.held = s.constraints.Marshal(wl.ConstraintsConfinePointer, wl.ZwpConfinedPointerV1, 1, 0, surf, uintptr(s.pointer), uintptr(region), wl.LifetimePersistent)
 		region.Destroy(0)
 		s.lockedPointer = false
 	}
+	if s.held == 0 {
+		return
+	}
+	// Each request has its own flag: late events cannot confirm a new hold.
+	active := new(atomic.Bool)
+	if err := s.held.Listen(func(op uint32, _ wl.Event) { active.Store(op == 0) }); err != nil {
+		s.waylandFree()
+		return
+	}
+	s.constraintActive = active
+	s.constraintArea = area
 	s.q.Flush()
 }
 
