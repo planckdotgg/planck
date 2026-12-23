@@ -136,6 +136,8 @@ type HostConfig struct {
 	// Clipboard is what the host shares: Send is host to client, Receive
 	// client to host.
 	Clipboard ClipboardConfig
+	// ClipboardExplicit makes this run override a saved direction, including off.
+	ClipboardExplicit bool
 	// OpenClipboard replaces clipboard.Open.
 	OpenClipboard func() (clipboard.Board, error)
 	// Injector replaces the platform injector when InjectInput is set.
@@ -210,16 +212,21 @@ func (c HostConfig) FromStored(s config.HostConfig) HostConfig {
 	c.Session = SessionSettings{StayAwake: s.StayAwake, LockOnDisconnect: s.LockOnDisconnect, MuteSpeakers: s.MuteSpeakers,
 		PrivacyMode: s.PrivacyMode, IdleTimeout: time.Duration(s.IdleTimeoutMinutes) * time.Minute}
 	c.FileTransfer, c.FileTransferDir = s.FileTransfer, s.FileTransferDir
-	c.Clipboard = ClipboardConfig{}
-	switch s.Clipboard {
-	case config.ClipboardBoth:
-		c.Clipboard = ClipboardConfig{Send: true, Receive: true}
-	case config.ClipboardHostToClient:
-		c.Clipboard.Send = true
-	case config.ClipboardClientToHost:
-		c.Clipboard.Receive = true
-	}
+	c.Clipboard = storedClipboard(s.Clipboard)
+	c.ClipboardExplicit = true
 	return c
+}
+
+func storedClipboard(direction string) ClipboardConfig {
+	switch direction {
+	case config.ClipboardBoth:
+		return ClipboardConfig{Send: true, Receive: true}
+	case config.ClipboardHostToClient:
+		return ClipboardConfig{Send: true}
+	case config.ClipboardClientToHost:
+		return ClipboardConfig{Receive: true}
+	}
+	return ClipboardConfig{}
 }
 
 // HostStats is a snapshot of the host and its current client.
@@ -359,6 +366,9 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	}
 	if err := config.SaveHostConfig(dir, stored); err != nil {
 		return nil, err
+	}
+	if !cfg.ClipboardExplicit && stored.Clipboard != "" {
+		cfg.Clipboard = storedClipboard(stored.Clipboard)
 	}
 	cfg.FileTransfer = cfg.FileTransfer && stored.FileTransfer
 	if cfg.FileTransferDir == "" {
@@ -794,6 +804,9 @@ func (h *Host) acceptLoop(ctx context.Context) {
 		old := h.cur
 		h.cancelFilesLocked()
 		h.cur = st
+		if clip := h.clip.Load(); clip != nil {
+			clip.connected(sess)
+		}
 		h.mu.Unlock()
 		if old != nil {
 			h.takeover(old, sess.PeerName())
@@ -1353,6 +1366,10 @@ func (h *Host) traceInput(in wire.Input, recv int64) {
 
 func (h *Host) onControl(m wire.Message) {
 	switch m := m.(type) {
+	case *wire.PeerState:
+		if clip := h.clip.Load(); clip != nil {
+			clip.notify()
+		}
 	case *wire.RefInvalidate:
 		h.mu.Lock()
 		st := h.cur
@@ -1444,7 +1461,11 @@ func (h *Host) SetClipboard(c ClipboardConfig) {
 	if sync := h.clip.Load(); sync != nil {
 		sync.setConfig(c)
 	} else if c.any() {
-		h.clip.Store(openClipSync(h.cfg.OpenClipboard, c, h.liveSession, h.peerReceivesClipboard, h.logf))
+		clip := openClipSync(h.cfg.OpenClipboard, c, h.liveSession, h.peerReceivesClipboard, h.logf)
+		h.clip.Store(clip)
+		if clip != nil && h.cur != nil {
+			clip.connected(h.cur.sess)
+		}
 	}
 	h.mu.Unlock()
 	if st := h.current(); st != nil {

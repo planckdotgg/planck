@@ -465,6 +465,9 @@ func (c *Client) Connect(ctx context.Context, t Target) error {
 	}
 	c.mu.Lock()
 	c.conn, c.target = cc, t
+	if c.clip != nil {
+		c.clip.connected(cc.session())
+	}
 	c.mu.Unlock()
 	c.syncInputTrace(cc.live.Load())
 	cc.wg.Go(func() { c.watchRoutes(cc, t) })
@@ -729,6 +732,8 @@ func (c *Client) dialRoute(ctx context.Context, cc *conn, r resolved) (*route, e
 			Audio:       cc.onAudio,
 			Control: func(m wire.Message) {
 				switch m := m.(type) {
+				case *wire.PeerState:
+					c.wakeClipboard()
 				case *wire.Goodbye:
 					rt.bye.Store(true)
 				case *wire.Profile, *wire.Stream:
@@ -1178,6 +1183,7 @@ func (c *Client) switchRoute(cc *conn, r resolved) error {
 		cc.jb.Restart()
 	}
 	old := cc.goLive(rt, c.logf)
+	c.wakeClipboard()
 	c.syncInputTrace(rt)
 	cc.switches.Add(1)
 	c.logf("planck: stream moved from %s %s to %s %s (%d-byte datagrams)", old.kind, old.addr, rt.kind, rt.addr, rt.sess.MaxDatagram())
@@ -1887,6 +1893,17 @@ func (c *Client) startClipboard(cfg ClientConfig) {
 		s := c.liveSession()
 		return s != nil && s.PeerState().ClipboardRecv
 	}, c.logf)
+	if c.clip != nil && c.conn != nil {
+		c.clip.connected(c.conn.session())
+	}
+}
+
+func (c *Client) wakeClipboard() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.clip != nil {
+		c.clip.notify()
+	}
 }
 
 func (c *Client) onClipboard(clip *wire.Clip) {

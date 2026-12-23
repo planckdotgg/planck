@@ -40,7 +40,9 @@ type clipSync struct {
 	peerReceives func() bool
 
 	cfg     atomic.Pointer[ClipboardConfig]
-	pending chan clipboard.Item
+	pending atomic.Pointer[pendingCopy]
+	peer    atomic.Pointer[[32]byte]
+	wake    chan struct{}
 	cancel  context.CancelFunc
 	done    chan struct{}
 
@@ -49,7 +51,7 @@ type clipSync struct {
 
 func startClipSync(board clipboard.Board, cfg ClipboardConfig, session func() *transport.Session, peerReceives func() bool, logf func(string, ...any)) (*clipSync, error) {
 	s := &clipSync{board: board, guard: clipboard.NewGuard(), logf: logf, session: session, peerReceives: peerReceives,
-		pending: make(chan clipboard.Item, 1), done: make(chan struct{})}
+		wake: make(chan struct{}, 1), done: make(chan struct{})}
 	s.cfg.Store(&cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
@@ -63,38 +65,63 @@ func startClipSync(board clipboard.Board, cfg ClipboardConfig, session func() *t
 
 func (s *clipSync) config() ClipboardConfig { return *s.cfg.Load() }
 
-func (s *clipSync) setConfig(c ClipboardConfig) { s.cfg.Store(&c) }
+func (s *clipSync) setConfig(c ClipboardConfig) {
+	s.cfg.Store(&c)
+	s.notify()
+}
 
-// changed runs on the clipboard's watcher; the send happens elsewhere so a
-// large image never holds up the watcher. Only the newest change waits.
+// Keep a pending copy across route changes, but not across different peers.
+type pendingCopy struct {
+	item clipboard.Item
+	peer *[32]byte
+}
+
+func (s *clipSync) connected(sess *transport.Session) {
+	fp := sess.PeerFingerprint()
+	s.peer.Store(&fp)
+	s.notify()
+}
+
+func (s *clipSync) notify() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// The watcher never waits on a network write. Only the newest change waits.
 func (s *clipSync) changed(it clipboard.Item) {
 	if !s.config().Send {
 		return
 	}
-	select {
-	case s.pending <- it:
-	default:
-		select {
-		case <-s.pending:
-		default:
-		}
-		s.pending <- it
-	}
+	s.pending.Store(&pendingCopy{item: it, peer: s.peer.Load()})
+	s.notify()
 }
 
 func (s *clipSync) sendLoop(ctx context.Context) {
 	defer close(s.done)
 	for {
-		var it clipboard.Item
 		select {
 		case <-ctx.Done():
 			return
-		case it = <-s.pending:
+		case <-s.wake:
 		}
-		sess := s.session()
-		if sess == nil || !s.config().Send || !s.peerReceives() {
+		pending := s.pending.Load()
+		if pending == nil || !s.config().Send || ctx.Err() != nil {
 			continue
 		}
+		sess := s.session()
+		if sess == nil {
+			continue
+		}
+		if pending.peer != nil && *pending.peer != sess.PeerFingerprint() {
+			s.pending.CompareAndSwap(pending, nil)
+			continue
+		}
+		if !s.peerReceives() || !s.pending.CompareAndSwap(pending, nil) {
+			continue
+		}
+		it := pending.item
 		if it.TooLarge() {
 			s.skipped.Add(1)
 			s.logf("planck: clipboard item of %d MiB not shared (the limit is 16 MiB)", it.Size>>20)
@@ -113,6 +140,8 @@ func (s *clipSync) sendLoop(ctx context.Context) {
 		case err == nil:
 		case errors.Is(err, transport.ErrPeerUnsupported):
 		default:
+			// A route may have closed mid-write. Wait for a wake, never spin.
+			s.pending.CompareAndSwap(nil, pending)
 			s.logf("planck: clipboard not shared: %v", err)
 		}
 	}

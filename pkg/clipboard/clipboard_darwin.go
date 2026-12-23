@@ -4,9 +4,11 @@ package clipboard
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -105,7 +107,15 @@ func (p *pasteboard) changeCount() (n int) {
 }
 
 func (p *pasteboard) Read() (it Item, ok bool, err error) {
-	withPool(func() { it, ok = p.read() })
+	withPool(func() {
+		pb := p.pb()
+		before := objc.Send[int](pb, sel("changeCount"))
+		it, ok = p.read()
+		// The data and its concealment markers must belong to the same copy.
+		if before != objc.Send[int](pb, sel("changeCount")) {
+			it, ok = Item{}, false
+		}
+	})
 	return it, ok, nil
 }
 
@@ -161,25 +171,32 @@ func (p *pasteboard) Write(it Item) error {
 	if len(it.Data) > MaxSize {
 		return ErrTooLarge
 	}
-	if it.Format != Text && it.Format != PNG {
+	if (it.Format != Text && it.Format != PNG) || (it.Format == Text && !utf8.Valid(it.Data)) {
 		return ErrFormat
 	}
+	var written bool
 	withPool(func() {
 		pb := p.pb()
 		pb.Send(sel("clearContents"))
 		if it.Format == Text {
 			str := class("NSString").Send(sel("alloc")).Send(sel("initWithData:encoding:"), nsData(it.Data), utf8Encoding).Send(sel("autorelease"))
-			pb.Send(sel("setString:forType:"), str, nsString(typeText))
+			written = str != 0 && objc.Send[bool](pb, sel("setString:forType:"), str, nsString(typeText))
 			return
 		}
 		data := nsData(it.Data)
-		pb.Send(sel("setData:forType:"), data, nsString(typePNG))
+		written = objc.Send[bool](pb, sel("setData:forType:"), data, nsString(typePNG))
+		if !written {
+			return
+		}
 		if rep := class("NSBitmapImageRep").Send(sel("imageRepWithData:"), data); rep != 0 {
 			if tiff := rep.Send(sel("TIFFRepresentation")); tiff != 0 {
 				pb.Send(sel("setData:forType:"), tiff, nsString(typeTIFF))
 			}
 		}
 	})
+	if !written {
+		return errors.New("clipboard: pasteboard write failed")
+	}
 	return nil
 }
 
@@ -197,6 +214,7 @@ func (p *pasteboard) Watch(ctx context.Context, onChange func(Item)) error {
 	last := p.changeCount()
 	go func() {
 		defer close(done)
+		retries := 0
 		t := time.NewTicker(pollInterval)
 		defer t.Stop()
 		for {
@@ -207,7 +225,13 @@ func (p *pasteboard) Watch(ctx context.Context, onChange func(Item)) error {
 			}
 			if n := p.changeCount(); n != last {
 				last = n
-				if it, ok, _ := p.Read(); ok {
+				// Owners can declare types before supplying data at the same count.
+				retries = 5
+			}
+			if retries > 0 {
+				retries--
+				if it, ok, _ := p.Read(); ok && p.changeCount() == last {
+					retries = 0
 					onChange(it)
 				}
 			}

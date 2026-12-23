@@ -120,7 +120,7 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	fs.BoolVar(&cfg.NoAudio, "no-audio", false, "do not capture or stream audio")
 	excludePIDs := fs.String("audio-exclude-pids", "", "comma-separated processes, such as a voice chat app, left out of the streamed audio (macOS; Windows leaves out only Planck)")
 	fs.StringVar(&cfg.MicDevice, "mic-device", "", `virtual input device the client's microphone plays into, by part of its name (default: Planck Virtual Audio, then Steam Streaming Microphone, VB-Cable or BlackHole); "off" refuses the microphone`)
-	clip := fs.String("clipboard", "both", "share the clipboard: both, host-to-client, client-to-host or off")
+	clip := fs.String("clipboard", "both", "override host.json clipboard: both, host-to-client, client-to-host or off")
 	fs.BoolVar(&cfg.Synth, "synth", false, "stream a generated test pattern at -width x -height and -fps instead of a display")
 	fs.BoolVar(&cfg.InputTrace, "input-trace", false, "trace input and the cursor to the config directory's logs/input-trace-host-*.jsonl for every session (also "+inputtrace.Env+"=1); without it the host traces while a client asks")
 	fs.BoolVar(&o.noTelemetry, "no-telemetry", false, "send no anonymous usage telemetry this run (Settings › General, or \"telemetryEnabled\": false in client.json, turns it off for good)")
@@ -182,6 +182,7 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	if cfg.MicDevice == "off" {
 		cfg.MicDevice, cfg.NoMic = "", true
 	}
+	cfg.ClipboardExplicit = set["clipboard"]
 	switch *clip {
 	case "both":
 		cfg.Clipboard = session.ClipboardConfig{Send: true, Receive: true}

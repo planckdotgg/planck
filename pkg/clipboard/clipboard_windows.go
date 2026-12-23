@@ -23,6 +23,8 @@ var (
 	procCreateWindowEx    = user32.NewProc("CreateWindowExW")
 	procDefWindowProc     = user32.NewProc("DefWindowProcW")
 	procDestroyWindow     = user32.NewProc("DestroyWindow")
+	procSetTimer          = user32.NewProc("SetTimer")
+	procKillTimer         = user32.NewProc("KillTimer")
 	procGetMessage        = user32.NewProc("GetMessageW")
 	procDispatchMessage   = user32.NewProc("DispatchMessageW")
 	procPostMessage       = user32.NewProc("PostMessageW")
@@ -52,6 +54,7 @@ const (
 
 	wmDestroy         = 0x0002
 	wmClose           = 0x0010
+	wmTimer           = 0x0113
 	wmClipboardUpdate = 0x031D
 	wmApp             = 0x8000
 	hwndMessage       = ^uintptr(2) // (HWND)-3
@@ -113,6 +116,11 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		b := v.(*board)
 		switch message {
 		case wmClipboardUpdate:
+			b.retries = 5
+			b.changed()
+			return 0
+		case wmTimer:
+			procKillTimer.Call(hwnd, wParam)
 			b.changed()
 			return 0
 		case wmApp:
@@ -149,6 +157,7 @@ type board struct {
 	mu      sync.Mutex
 	watch   func(Item)
 	closed  bool
+	retries int
 	lastSeq uintptr // set on the window thread only
 }
 
@@ -239,14 +248,26 @@ func (b *board) changed() {
 	if seq == b.lastSeq {
 		return
 	}
-	b.lastSeq = seq
 	b.mu.Lock()
 	watch := b.watch
 	b.mu.Unlock()
 	if watch == nil {
 		return
 	}
-	if it, ok := b.read(); ok {
+	// A busy clipboard may not generate another WM_CLIPBOARDUPDATE.
+	if !b.open() {
+		if b.retries > 0 {
+			b.retries--
+			procSetTimer.Call(b.hwnd, 1, 50, 0)
+		}
+		return
+	}
+	it, ok := readOpen()
+	if ok {
+		b.lastSeq, _, _ = procGetSequenceNumber.Call()
+	}
+	procCloseClipboard.Call()
+	if ok {
 		watch(it)
 	}
 }
@@ -315,6 +336,10 @@ func (b *board) read() (Item, bool) {
 		return Item{}, false
 	}
 	defer procCloseClipboard.Call()
+	return readOpen()
+}
+
+func readOpen() (Item, bool) {
 	if available(fmtExclude) || available(fmtViewerSkip) {
 		return Item{}, false
 	}
@@ -441,10 +466,9 @@ func (b *board) Write(it Item) error {
 				err = errors.New("clipboard: SetClipboardData failed")
 			}
 		}
-		procCloseClipboard.Call()
-		// The listener sees this write as one update, or none yet: either
-		// way it is not another app's change.
+		// Sample before releasing ownership to another writer.
 		b.lastSeq, _, _ = procGetSequenceNumber.Call()
+		procCloseClipboard.Call()
 	})
 	if doErr != nil {
 		return doErr
