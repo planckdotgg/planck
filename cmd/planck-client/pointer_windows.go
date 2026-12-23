@@ -38,28 +38,26 @@ const (
 
 type winPoint struct{ X, Y int32 }
 
-type winRect struct{ Left, Top, Right, Bottom int32 }
-
 // winPointer holds the Windows pointer: confined, ClipCursor keeps it on
 // the picture and the window's own moves go on as usual; relative, it is
 // hidden and clipped to the picture's centre, and raw input brings the
 // mouse's motion, unaccelerated.
 type winPointer struct {
-	win     func() *mygo.Window
-	raw     rawMouse
-	clipped bool
-	// clip and setPos are ClipCursor, nil clearing it, and SetCursorPos.
-	clip   func(r *winRect)
-	setPos func(x, y int32)
+	win        func() *mygo.Window
+	raw        rawMouse
+	clipped    bool
+	nativeClip func(*winRect) bool
+	clip       func(r *winRect)
+	setPos     func(x, y int32)
 }
 
 func newSystemPointer(win func() *mygo.Window, motion func(dx, dy float64)) pointerSys {
 	p := &winPointer{}
 	*p = winPointer{
 		win: win, raw: rawMouse{motion: motion},
-		clip: func(r *winRect) {
+		nativeClip: func(r *winRect) bool {
 			ret, _, err := procClipCursor.Call(uintptr(unsafe.Pointer(r)))
-			p.clipped = r != nil && ret != 0
+
 			if itrace.On() {
 				rec := pointerSysRec{Call: "clip", Ret: int64(ret)}
 				if r != nil {
@@ -67,6 +65,7 @@ func newSystemPointer(win func() *mygo.Window, motion func(dx, dy float64)) poin
 				}
 				traceSys(winSysErr(rec, ret, err))
 			}
+			return ret != 0
 		},
 		setPos: func(x, y int32) {
 			ret, _, err := procSetCursorPos.Call(uintptr(x), uintptr(y))
@@ -100,8 +99,14 @@ func showCursor(on uintptr) {
 	}
 }
 
-// hold and free warp after the clip changes: SetCursorPos clamps to the
-// clip in place, the relative one a pixel wide.
+func (p *winPointer) applyClip(r *winRect) bool {
+	if p.nativeClip != nil {
+		return p.nativeClip(r)
+	}
+	p.clip(r)
+	return true
+}
+
 func (p *winPointer) hold(m pointerMode, area rect, at spot) bool {
 	r := p.screen(area)
 	if r.Right <= r.Left || r.Bottom <= r.Top {
@@ -119,27 +124,25 @@ func (p *winPointer) hold(m pointerMode, area rect, at spot) bool {
 		p.raw.epoch.Add(1)
 	}
 	p.raw.on.Store(m == pointerRelative)
-	p.clip(&r)
+	p.clipped = clipAndWarp(&r, at, p.applyClip, p.warp)
 	if !p.clipped {
 		p.free(spot{})
 		return false
 	}
-	p.warp(at)
 	return at.set
 }
 
 func (p *winPointer) free(at spot) bool {
 	p.raw.on.Store(false)
-	p.clip(nil)
-	p.warp(at)
-	return at.set
+	p.clipped = false
+	return clipAndWarp(nil, at, p.applyClip, p.warp) && at.set
 }
 
 func (p *winPointer) warp(at spot) {
-	if !at.set {
+	r := p.screen(rect{X: at.x, Y: at.y, W: 1, H: 1})
+	if r.Right <= r.Left || r.Bottom <= r.Top {
 		return
 	}
-	r := p.screen(rect{X: at.x, Y: at.y})
 	p.setPos(r.Left, r.Top)
 }
 
@@ -147,6 +150,9 @@ func (p *winPointer) warp(at spot) {
 func (p *winPointer) screen(a rect) winRect {
 	w := p.win()
 	if w == nil {
+		if p.nativeClip == nil {
+			return winRect{int32(a.X), int32(a.Y), int32(a.X + a.W), int32(a.Y + a.H)}
+		}
 		return winRect{}
 	}
 	var o winPoint

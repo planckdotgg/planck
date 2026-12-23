@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"unicode"
 
 	"github.com/planckdotgg/planck/pkg/wire"
@@ -25,7 +26,7 @@ var reservedDevice = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|
 var partialName = regexp.MustCompile(`^\.planck-part-[0-9]+-[0-9]+$`)
 
 func validFilePath(name string) bool {
-	if len(name) > wire.MaxFilePath || name == "." || !fs.ValidPath(name) || strings.Count(name, "/") >= 16 || strings.ContainsAny(name, `\:<>"|?*`) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+	if len(name) > wire.MaxFilePath || name == "." || !fs.ValidPath(name) || strings.Count(name, "/") >= 16 || strings.ContainsAny(name, `\:<>"|?*`) || strings.IndexFunc(name, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) }) >= 0 {
 		return false
 	}
 	for _, part := range strings.Split(name, "/") {
@@ -266,7 +267,12 @@ func saveFile(ctx context.Context, dir string, h wire.FileHeader, name string, s
 		if e != nil || isLink(current) || !os.SameFile(info, current) {
 			return errInvalidFile
 		}
-		err = publish(func() error { return r.Link(tmp, dest) })
+		err = publish(func() error {
+			if err := r.Link(tmp, dest); err != nil {
+				return publishFallback(r, tmp, dest, err)
+			}
+			return nil
+		})
 		if !errors.Is(err, os.ErrExist) {
 			return err
 		}
@@ -275,4 +281,22 @@ func saveFile(ctx context.Context, dir string, h wire.FileHeader, name string, s
 		}
 	}
 	return errInvalidFile
+}
+
+func publishFallback(r *os.Root, tmp, dest string, err error) error {
+	if !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, syscall.ENOTSUP) && !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, syscall.EXDEV) && !errors.Is(err, syscall.EPERM) && !unsupportedLink(err) {
+		return err
+	}
+	if _, err := r.Lstat(dest); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// An entry can appear after Lstat. Never use a replacing rename.
+	dir, err := r.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return renameExclusive(dir, tmp, dest)
 }

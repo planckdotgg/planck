@@ -77,13 +77,6 @@ func runGUI(o options) error {
 	defer b.usageTel.Close(2 * time.Second)
 	b.usageTel.Launched()
 	app = ui.NewApp(b)
-	b.onReconnecting = func(c *session.Client, on bool) {
-		mygo.RunOnMain(func() {
-			if b.current() == c {
-				app.SetReconnecting(on)
-			}
-		})
-	}
 	video.keyframe = b.RequestKeyframe
 	app.OnOverlayChange(video.overlayState)
 	ptr.send, ptr.changed = b.SendInput, app.Notify

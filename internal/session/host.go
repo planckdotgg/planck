@@ -716,6 +716,16 @@ func beaconAddrs(port uint16) []netip.AddrPort {
 	return dst
 }
 
+// Only a successful reload can revoke a previously admitted session.
+func (h *Host) activeTrusted(fp [32]byte) bool {
+	_, ok, err := h.pairs.reloadPeer(fp)
+	if err != nil {
+		h.logf("planck: reload active session trust: %v", err)
+		return true
+	}
+	return ok
+}
+
 // A separate settings process can revoke the active client.
 func (h *Host) watchTrust(ctx context.Context) {
 	tick := time.NewTicker(time.Second)
@@ -729,7 +739,7 @@ func (h *Host) watchTrust(ctx context.Context) {
 			if st == nil {
 				continue
 			}
-			if _, ok := h.pairs.lookup(st.sess.PeerFingerprint()); ok {
+			if h.activeTrusted(st.sess.PeerFingerprint()) {
 				continue
 			}
 			h.mu.Lock()

@@ -23,3 +23,5 @@ func withDestination(dir string, fn func(string) error) error {
 	}
 	return fn(dir)
 }
+
+func unsupportedLink(error) bool { return false }

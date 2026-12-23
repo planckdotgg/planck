@@ -93,13 +93,18 @@ func (p *pairings) reloadLocked() error {
 }
 
 func (p *pairings) lookup(fp [32]byte) (PairedClient, bool) {
+	c, ok, _ := p.reloadPeer(fp)
+	return c, ok
+}
+
+func (p *pairings) reloadPeer(fp [32]byte) (PairedClient, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.reloadLocked() != nil {
-		return PairedClient{}, false
+	if err := p.reloadLocked(); err != nil {
+		return PairedClient{}, false, err
 	}
 	c, ok := p.clients[hex.EncodeToString(fp[:])]
-	return c, ok
+	return c, ok, nil
 }
 
 // Lock a stable sibling, not the inode replaced by writeAtomic. Closing

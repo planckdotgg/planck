@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,4 +75,47 @@ func withDestination(dir string, fn func(string) error) error {
 		dir = filepath.Join(downloads, "Planck")
 	}
 	return fn(dir)
+}
+
+func unsupportedLink(err error) bool {
+	return errors.Is(err, windows.ERROR_INVALID_FUNCTION) || errors.Is(err, windows.ERROR_NOT_SAME_DEVICE)
+}
+
+func renameExclusive(dir *os.File, tmp, dest string) error {
+	src, err := windows.NewNTUnicodeString(tmp)
+	if err != nil {
+		return err
+	}
+	dst, err := windows.UTF16FromString(dest)
+	if err != nil {
+		return err
+	}
+	root := windows.Handle(dir.Fd())
+	attr := windows.OBJECT_ATTRIBUTES{RootDirectory: root, ObjectName: src, Attributes: windows.OBJ_DONT_REPARSE}
+	attr.Length = uint32(unsafe.Sizeof(attr))
+	var h windows.Handle
+	var ios windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&h, windows.DELETE|windows.SYNCHRONIZE, &attr, &ios, nil, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_NON_DIRECTORY_FILE, 0, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	// FILE_RENAME_INFORMATION with ReplaceIfExists clear, relative to the pinned directory.
+	var info struct {
+		replace byte
+		root    windows.Handle
+		length  uint32
+		name    [256]uint16
+	}
+	if len(dst) > len(info.name) {
+		return errInvalidFile
+	}
+	info.root = root
+	info.length = uint32(2 * (len(dst) - 1))
+	copy(info.name[:], dst)
+	err = windows.NtSetInformationFile(h, &ios, &info.replace, uint32(unsafe.Sizeof(info)), windows.FileRenameInformation)
+	if err == windows.STATUS_OBJECT_NAME_COLLISION {
+		return os.ErrExist
+	}
+	return err
 }

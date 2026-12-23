@@ -385,9 +385,11 @@ func (a *App) step(c *mui.Context, stream bool) {
 	split := a.streamWin != nil
 	if stream {
 		// The stream's window starts the overlay it draws.
-		if tel := a.backend.Telemetry(); tel.Connected && !a.ovlLive {
+		tel := a.backend.Telemetry()
+		if tel.Connected && !a.ovlLive {
 			a.beginOverlay(c)
 		}
+		a.SetReconnecting(tel.Reconnecting)
 		return
 	}
 	a.mu.Lock()
@@ -423,6 +425,9 @@ func (a *App) step(c *mui.Context, stream bool) {
 	}
 	if !split && tel.Connected && !a.ovlLive {
 		a.beginOverlay(c)
+	}
+	if !split || !tel.Connected {
+		a.SetReconnecting(tel.Reconnecting)
 	}
 	if tel.Connected {
 		a.watchStreamFullscreen()

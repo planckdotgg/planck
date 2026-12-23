@@ -25,21 +25,46 @@ type PlayerStats struct {
 	Dropped uint64        // samples dropped to keep MaxQueue
 }
 
-// DevicePlayer plays PCM on the default output device through oto.
+// DevicePlayer plays PCM on the default output device.
 type DevicePlayer struct {
 	ring   *pcmRing
 	player *oto.Player
+	ctx    *oto.Context
+	native Player
 	mu     sync.Mutex
 	closed bool
 }
 
 // oto allows one context per process; every DevicePlayer shares it, so the
 // first DeviceBuffer wins.
-var (
-	otoOnce sync.Once
-	otoCtx  *oto.Context
-	otoErr  error
-)
+var sharedOto otoCache
+
+type otoCache struct {
+	mu  sync.Mutex
+	ctx *oto.Context
+}
+
+func (c *otoCache) get(create func() (*oto.Context, error)) (*oto.Context, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx != nil {
+		return c.ctx, nil
+	}
+	ctx, err := create()
+	if err != nil {
+		return nil, err
+	}
+	c.ctx = ctx
+	return ctx, nil
+}
+
+func (c *otoCache) invalidate(ctx *oto.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx == ctx {
+		c.ctx = nil
+	}
+}
 
 func samplesFor(d time.Duration) int {
 	return int(int64(SampleRate)*int64(d)/int64(time.Second)) * Channels
@@ -52,23 +77,26 @@ func NewPlayer(cfg PlayerConfig) (*DevicePlayer, error) {
 	if cfg.MaxQueue == 0 {
 		cfg.MaxQueue = 60 * time.Millisecond
 	}
-	otoOnce.Do(func() {
-		var ready chan struct{}
-		otoCtx, ready, otoErr = oto.NewContext(&oto.NewContextOptions{
-			SampleRate:   SampleRate,
-			ChannelCount: Channels,
-			Format:       oto.FormatSignedInt16LE,
-			BufferSize:   cfg.DeviceBuffer,
-		})
-		if otoErr == nil {
-			<-ready
+	ctx, err := sharedOto.get(func() (*oto.Context, error) {
+		ctx, ready, err := oto.NewContext(&oto.NewContextOptions{SampleRate: SampleRate, ChannelCount: Channels, Format: oto.FormatSignedInt16LE, BufferSize: cfg.DeviceBuffer})
+		if err != nil {
+			return nil, err
 		}
+		<-ready
+		return ctx, ctx.Err()
 	})
-	if otoErr != nil {
-		return nil, fmt.Errorf("audio: output device: %w", otoErr)
+	p := &DevicePlayer{ring: newPCMRing(samplesFor(cfg.MaxQueue)), ctx: ctx}
+	if err != nil {
+		// oto reserves its process-wide context even when initialization fails.
+		// Native default endpoints can be opened again after device loss.
+		native, openErr := openOutput(Device{})
+		if openErr != nil {
+			return nil, fmt.Errorf("audio: output device: %v; native: %w", err, openErr)
+		}
+		p.native = native
+		return p, nil
 	}
-	p := &DevicePlayer{ring: newPCMRing(samplesFor(cfg.MaxQueue))}
-	p.player = otoCtx.NewPlayer(p)
+	p.player = ctx.NewPlayer(p)
 	// oto reads ahead up to this many bytes. Less than 20ms let its mixer
 	// run dry between 1ms source polls and insert silence.
 	p.player.SetBufferSize(samplesFor(20*time.Millisecond) * 2)
@@ -86,14 +114,24 @@ func (p *DevicePlayer) Write(pcm []int16) error {
 	if closed {
 		return ErrClosed
 	}
-	if err := otoCtx.Err(); err != nil {
+	if p.native != nil {
+		return p.native.Write(pcm)
+	}
+	if err := p.ctx.Err(); err != nil {
+		sharedOto.invalidate(p.ctx)
 		return fmt.Errorf("audio: output device: %w", err)
+	}
+	if err := p.player.Err(); err != nil {
+		return err
 	}
 	p.ring.write(pcm)
 	return nil
 }
 
 func (p *DevicePlayer) Stats() PlayerStats {
+	if p.native != nil {
+		return PlayerStats{}
+	}
 	buffered := p.player.BufferedSize() / 2
 	p.ring.mu.Lock()
 	defer p.ring.mu.Unlock()
@@ -110,6 +148,9 @@ func (p *DevicePlayer) Close() error {
 		return nil
 	}
 	p.closed = true
+	if p.native != nil {
+		return p.native.Close()
+	}
 	return p.player.Close()
 }
 

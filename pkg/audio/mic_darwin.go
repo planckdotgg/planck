@@ -172,12 +172,15 @@ func (m *aqMic) Close() error {
 
 // aqSink plays PCM into one output device with an audio queue.
 type aqSink struct {
-	dev    VirtualMic
-	ring   *pcmRing
-	aq     uintptr
-	handle uintptr
-	mu     sync.Mutex
-	closed bool
+	dev      VirtualMic
+	ring     *pcmRing
+	aq       uintptr
+	handle   uintptr
+	mu       sync.Mutex
+	closed   bool
+	status   atomic.Int32
+	started  time.Time
+	lastFill atomic.Int64
 }
 
 // OpenMicSink plays mic PCM into dev, found with FindVirtualMic.
@@ -199,7 +202,7 @@ func openOutput(d Device) (Player, error) {
 }
 
 func openQueueSink(dev VirtualMic, channels int) (*aqSink, error) {
-	s := &aqSink{dev: dev, ring: newPCMRing(FrameSamples(60*time.Millisecond) * channels)}
+	s := &aqSink{dev: dev, started: time.Now(), ring: newPCMRing(FrameSamples(60*time.Millisecond) * channels)}
 	aq, handle, bufs, err := newQueue(s, false, channels, dev.ID)
 	if err != nil {
 		return nil, fmt.Errorf("audio: open %s: %w", dev.Name, err)
@@ -207,6 +210,11 @@ func openQueueSink(dev VirtualMic, channels int) (*aqSink, error) {
 	s.aq, s.handle = aq, handle
 	for _, b := range bufs {
 		s.fill(aq, b)
+		if err := s.queueError(); err != nil {
+			audioQueueDispose(aq, true)
+			queues.Delete(handle)
+			return nil, err
+		}
 	}
 	if err := osStatus("AudioQueueStart", audioQueueStart(aq, 0)); err != nil {
 		audioQueueDispose(aq, true)
@@ -219,11 +227,29 @@ func openQueueSink(dev VirtualMic, channels int) (*aqSink, error) {
 // fill hands the queue the next buffer: queued PCM, then silence, since
 // an output queue stops when it runs out of buffers.
 func (s *aqSink) fill(aq uintptr, b *audioQueueBuffer) {
+	if s.status.Load() != 0 {
+		return
+	}
 	dst := unsafe.Slice((*byte)(b.data), b.capacity)
 	n := s.ring.read(dst)
 	clear(dst[n:])
 	b.size = b.capacity
-	audioQueueEnqueueBuffer(aq, b, 0, 0)
+	if st := audioQueueEnqueueBuffer(aq, b, 0, 0); st != 0 {
+		s.status.Store(st)
+		return
+	}
+	s.lastFill.Store(int64(time.Since(s.started)))
+}
+
+func (s *aqSink) queueError() error {
+	if err := osStatus("AudioQueueEnqueueBuffer", s.status.Load()); err != nil {
+		return err
+	}
+	// Unplugging a device can also silence callbacks without an OSStatus.
+	if time.Since(s.started)-time.Duration(s.lastFill.Load()) > 500*time.Millisecond {
+		return errors.New("audio: output queue stalled")
+	}
+	return nil
 }
 
 func (s *aqSink) Device() string { return s.dev.Name }
@@ -233,6 +259,9 @@ func (s *aqSink) Write(pcm []int16) error {
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
+	}
+	if err := s.queueError(); err != nil {
+		return err
 	}
 	s.ring.write(pcm)
 	return nil

@@ -58,11 +58,10 @@ type backend struct {
 	// PreferLAN.
 	routeConfig session.RouteConfig
 	// overrides are the command line's, over the stored ones.
-	overrides      defaults.UserOverrides
-	viewSize       func() (w, h int)
-	display        func() defaults.ClientDisplay
-	onCursor       func(wire.CursorState)
-	onReconnecting func(*session.Client, bool)
+	overrides defaults.UserOverrides
+	viewSize  func() (w, h int)
+	display   func() defaults.ClientDisplay
+	onCursor  func(wire.CursorState)
 	// onCursorShape hears the host's cursor image; nil does not ask for it.
 	onCursorShape func(wire.CursorShape)
 	// onSystemKeys hears immersive mode turned on or off.
@@ -100,11 +99,12 @@ type backend struct {
 	hostStored config.HostConfig
 	// stats is the stream's last sample, from started; last is the final
 	// sample of the stream before.
-	stats   ui.SessionStats
-	started time.Time
-	last    *ui.SessionStats
-	client  *session.Client
-	target  session.Target
+	stats        ui.SessionStats
+	started      time.Time
+	last         *ui.SessionStats
+	client       *session.Client
+	reconnecting *atomic.Bool // owned by this client, including any late callbacks
+	target       session.Target
 	// dialing counts the streams being dialed: they hold the stream's
 	// slot against a calibration before b.client is set.
 	dialing int
@@ -694,7 +694,7 @@ func (b *backend) dial(ctx context.Context, t session.Target, pin string) error 
 	}()
 	s, name := b.settings, b.name
 	old := b.client
-	b.client = nil
+	b.client, b.reconnecting = nil, nil
 	if old != nil {
 		b.endSessionLocked()
 	}
@@ -733,11 +733,12 @@ func (b *backend) dialNew(ctx context.Context, t session.Target, pin string, s u
 	if id := s.MicDevice; id != "" {
 		cfg.OpenMic = func() (audio.MicCapturer, error) { return audio.NewMicCapturerOn(id) }
 	}
-	var c *session.Client
-	if b.onReconnecting != nil {
-		cfg.OnReconnecting = func(on bool) { b.onReconnecting(c, on) }
+	var reconnecting atomic.Bool
+	cfg.OnReconnecting = func(on bool) {
+		reconnecting.Store(on)
+		b.changed()
 	}
-	c, err = session.NewClient(cfg)
+	c, err := session.NewClient(cfg)
 	if err != nil {
 		return err
 	}
@@ -756,7 +757,7 @@ func (b *backend) dialNew(ctx context.Context, t session.Target, pin string, s u
 	}
 	st := c.Stats()
 	b.mu.Lock()
-	b.client, b.target = c, t
+	b.client, b.reconnecting, b.target = c, &reconnecting, t
 	b.connected = hostKey(st)
 	b.tel = telemetry(st)
 	b.started = time.Now()
@@ -893,7 +894,7 @@ func (b *backend) follow(c *session.Client) {
 	}
 	b.mu.Lock()
 	if b.client == c {
-		b.client, b.tel, b.connected = nil, ui.Telemetry{}, ""
+		b.client, b.reconnecting, b.tel, b.connected = nil, nil, ui.Telemetry{}, ""
 		b.endSessionLocked()
 	}
 	b.mu.Unlock()
@@ -945,7 +946,7 @@ func telemetry(s session.ClientStats) ui.Telemetry {
 func (b *backend) Disconnect() {
 	b.mu.Lock()
 	c := b.client
-	b.client, b.tel, b.connected = nil, ui.Telemetry{}, ""
+	b.client, b.reconnecting, b.tel, b.connected = nil, nil, ui.Telemetry{}, ""
 	b.endSessionLocked()
 	b.mu.Unlock()
 	if c != nil {
@@ -977,7 +978,9 @@ func clipboardOf(s ui.Settings) session.ClipboardConfig {
 func (b *backend) Telemetry() ui.Telemetry {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.tel
+	tel := b.tel
+	tel.Reconnecting = b.reconnecting != nil && b.reconnecting.Load()
+	return tel
 }
 
 func (b *backend) RequestKeyframe() {
@@ -1396,7 +1399,7 @@ func (b *backend) close() {
 	b.cancelCalibration()
 	b.mu.Lock()
 	c, h := b.client, b.host
-	b.client, b.host = nil, nil
+	b.client, b.reconnecting, b.host = nil, nil, nil
 	b.endUsageLocked()
 	b.mu.Unlock()
 	if c != nil {

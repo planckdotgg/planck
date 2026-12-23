@@ -1247,4 +1247,9 @@ func (a *App) watchCapture() bool {
 }
 
 // SetReconnecting takes ownership on the stream window's UI thread.
-func (a *App) SetReconnecting(on bool) { a.ovl.reconnecting = on; a.ovlStep() }
+func (a *App) SetReconnecting(on bool) {
+	if a.ovl.reconnecting != on {
+		a.ovl.reconnecting = on
+		a.ovlStep()
+	}
+}

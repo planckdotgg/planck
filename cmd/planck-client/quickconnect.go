@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/planckdotgg/planck/internal/ui"
+	"github.com/planckdotgg/planck/pkg/discovery"
 	"github.com/planckdotgg/planck/pkg/tailscale"
 )
 
@@ -126,6 +127,7 @@ func (b *backend) quickConnect(target string) (string, error) {
 		return "", ui.ErrUnknownHost
 	}
 	var matches []quickMatch
+	var pairedWithoutRoute string
 	for _, h := range hosts {
 		if strings.EqualFold(h.Name, q.text) || strings.EqualFold(h.AdvertisedName, q.text) {
 			addr := cmp.Or(h.Address, h.LANAddress, h.TailscaleAddress)
@@ -137,14 +139,22 @@ func (b *backend) quickConnect(target string) (string, error) {
 				}
 			}
 			matches = append(matches, quickMatch{h.ID, h.Name, route, addr})
+			if h.Paired && h.TailscaleAddress == "" && kindOf(quickIP(h.Address)) == discovery.PathLANDirect {
+				pairedWithoutRoute = h.ID
+			}
 		}
 	}
-	for _, peer := range magicDNS(b.finder.tailnetStatus(), q.text) {
+	peers := magicDNS(b.finder.tailnetStatus(), q.text)
+	for _, peer := range peers {
+		ip := quickIP(peer.address)
 		for _, h := range hosts {
-			if peer.address == h.Address || peer.address == h.TailscaleAddress {
+			if ip.IsValid() && (ip == quickIP(h.Address) || ip == quickIP(h.TailscaleAddress)) {
 				peer.id = h.ID
 				break
 			}
+		}
+		if peer.id == peer.address && len(peers) == 1 && len(matches) == 1 && pairedWithoutRoute != "" {
+			peer.id = pairedWithoutRoute
 		}
 		if !slices.ContainsFunc(matches, func(m quickMatch) bool { return m.id == peer.id }) {
 			matches = append(matches, peer)
@@ -160,6 +170,14 @@ func (b *backend) quickConnect(target string) (string, error) {
 		return q.text, nil
 	}
 	return "", ui.ErrUnknownHost
+}
+
+func quickIP(addr string) netip.Addr {
+	if ap, err := netip.ParseAddrPort(addr); err == nil {
+		return ap.Addr().Unmap()
+	}
+	ip, _ := netip.ParseAddr(addr)
+	return ip.Unmap()
 }
 
 type quickMatch struct{ id, name, route, address string }

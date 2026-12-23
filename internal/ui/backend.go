@@ -76,8 +76,9 @@ type HostInfo struct {
 
 // Telemetry is the live state of the stream, sampled once a frame.
 type Telemetry struct {
-	Connected bool
-	HostName  string
+	Reconnecting bool
+	Connected    bool
+	HostName     string
 	// HostID keys the host's own overrides; empty for a host reached by
 	// address that sent none.
 	HostID string

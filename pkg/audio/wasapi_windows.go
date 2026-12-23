@@ -791,6 +791,11 @@ func (s *wasapiSink) Write(pcm []int16) error {
 	if s.closed {
 		return ErrClosed
 	}
+	select {
+	case <-s.done:
+		return fmt.Errorf("audio: %s renderer stopped", s.dev.Name)
+	default:
+	}
 	s.ring.write(pcm)
 	return nil
 }
@@ -877,7 +882,7 @@ func (s *wasapiSink) renderLoop(ctx context.Context, ready chan<- error) {
 	for ctx.Err() == nil {
 		syscall.WaitForSingleObject(syscall.Handle(event), 10)
 		if hresult("GetCurrentPadding", client.call1(clientGetCurrentPadding, uintptr(unsafe.Pointer(&padding)))) != nil {
-			continue
+			return
 		}
 		s.ring.mu.Lock()
 		queued := uint32(s.ring.n / s.channels)
@@ -887,7 +892,7 @@ func (s *wasapiSink) renderLoop(ctx context.Context, ready chan<- error) {
 			continue
 		}
 		if hresult("GetBuffer", render.call2(renderGetBuffer, uintptr(frames), uintptr(unsafe.Pointer(&data)))) != nil {
-			continue
+			return
 		}
 		n := s.ring.read(scratch[:int(frames)*s.channels*2]) / 2
 		out := unsafe.Slice((*float32)(data), int(frames)*s.channels)
@@ -895,7 +900,9 @@ func (s *wasapiSink) renderLoop(ctx context.Context, ready chan<- error) {
 			out[i] = float32(int16(binary.LittleEndian.Uint16(scratch[2*i:]))) / 32768 * gain
 		}
 		clear(out[n:])
-		render.call2(renderReleaseBuffer, uintptr(frames), 0)
+		if hresult("ReleaseBuffer", render.call2(renderReleaseBuffer, uintptr(frames), 0)) != nil {
+			return
+		}
 	}
 }
 

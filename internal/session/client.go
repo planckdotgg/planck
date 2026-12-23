@@ -1461,13 +1461,8 @@ func (cc *conn) onAudio(h wire.AudioHeader, opus []byte) {
 // audioLoop plays one 10 ms frame per tick on transport.Mono deadlines; the
 // jitter buffer and the device queue absorb clock drift.
 func (cc *conn) audioLoop(open func() (audio.Player, error), logf func(string, ...any)) {
-	dec, err := audio.NewDecoder(audio.DefaultFrameDuration)
-	if err != nil {
-		logf("planck: audio decoder unavailable: %v", err)
-		return
-	}
-	playout := audio.NewPlayout(cc.jb, dec)
-	pcm := make([]int16, dec.FrameSamples()*audio.Channels)
+	var playout *audio.Playout
+	pcm := make([]int16, audio.FrameSamples(audio.DefaultFrameDuration)*audio.Channels)
 	var player audio.Player
 	closePlayer := func() {
 		if player != nil {
@@ -1479,10 +1474,10 @@ func (cc *conn) audioLoop(open func() (audio.Player, error), logf func(string, .
 	defer closePlayer()
 	var retryAt int64
 	var delay time.Duration
-	failed := func(err error) {
+	failed := func(stage string, err error) {
 		closePlayer()
 		if delay == 0 {
-			logf("planck: audio output unavailable: %v; retrying", err)
+			logf("planck: audio %s unavailable: %v; retrying", stage, err)
 			delay = 250 * time.Millisecond
 		} else {
 			delay = min(delay*2, 2*time.Second)
@@ -1497,7 +1492,20 @@ func (cc *conn) audioLoop(open func() (audio.Player, error), logf func(string, .
 		if now := transport.Mono(); now-next > 5*step {
 			next = now
 		}
+		if playout == nil {
+			if next < retryAt {
+				continue
+			}
+			dec, err := audio.NewDecoder(audio.DefaultFrameDuration)
+			if err != nil {
+				failed("decoder", err)
+				continue
+			}
+			playout = audio.NewPlayout(cc.jb, dec)
+		}
 		if _, err := playout.Next(pcm); err != nil {
+			playout = nil
+			failed("decoder", err)
 			continue
 		}
 		applyGain(pcm, math.Float64frombits(cc.gain.Load()))
@@ -1508,18 +1516,18 @@ func (cc *conn) audioLoop(open func() (audio.Player, error), logf func(string, .
 			}
 			p, err := open()
 			if err != nil {
-				failed(err)
+				failed("output", err)
 				continue
 			}
 			player = p
 		}
 		if err := player.Write(pcm); err != nil {
-			failed(err)
+			failed("output", err)
 			continue
 		}
 		cc.queuedAudio.Store(int64(playerQueued(player)))
 		if delay != 0 {
-			logf("planck: audio output recovered")
+			logf("planck: audio recovered")
 			delay = 0
 		}
 	}
