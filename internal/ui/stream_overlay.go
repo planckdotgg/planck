@@ -61,6 +61,8 @@ var easeOverlay = mui.CubicBezier(0.16, 1, 0.3, 1)
 // applies change it and then move it on (App.ovlStep); the view's
 // bindings read it after App.ovlTracks.
 type overlay struct {
+	transfer                                 FileStatus
+	dropTitle, dropHint                      string
 	relative, paused, reconnecting, fileDrop bool
 	clip                                     mui.Rect
 	hidden                                   bool
@@ -421,7 +423,7 @@ func (a *App) ovlStep() {
 	}
 	if o.hidden {
 		a.noteMenu(false)
-		a.noteOverlay(o.paused || !o.toast.at.IsZero() && now.Before(o.toast.at.Add(toastIn+toastHold+toastOut)), nil)
+		a.noteOverlay(o.transfer.Visible() || o.paused || !o.toast.at.IsZero() && now.Before(o.toast.at.Add(toastIn+toastHold+toastOut)), nil)
 		return
 	}
 	menu := o.menuOpen.Peek()
@@ -503,7 +505,7 @@ func (a *App) ovlStep() {
 		}
 	}
 	a.noteMenu(menu)
-	if o.paused {
+	if o.paused || o.transfer.Visible() {
 		a.noteOverlay(true, nil)
 	} else {
 		a.noteOverlay(true, a.rest(now))
@@ -621,6 +623,7 @@ func (a *App) overlayView(well mui.Element) {
 	})
 	a.toastView()
 	a.inputStatus()
+	a.fileTransferView()
 	a.ovlStep()
 }
 
@@ -1245,5 +1248,3 @@ func (a *App) watchCapture() bool {
 
 // SetReconnecting takes ownership on the stream window's UI thread.
 func (a *App) SetReconnecting(on bool) { a.ovl.reconnecting = on; a.ovlStep() }
-
-func (a *App) SetFileDropActive(on bool) { a.ovl.fileDrop = on; a.ovlStep() }

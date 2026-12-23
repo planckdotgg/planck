@@ -255,9 +255,10 @@ type ClientStats struct {
 
 // Client connects to one host at a time.
 type Client struct {
-	cfg  ClientConfig
-	dir  string
-	logf func(string, ...any)
+	outgoing *outgoingFiles
+	cfg      ClientConfig
+	dir      string
+	logf     func(string, ...any)
 	// activity counts what a route delivered, for stall detection.
 	activity func(*transport.Session) uint64
 
@@ -724,9 +725,10 @@ func (c *Client) dialRoute(ctx context.Context, cc *conn, r resolved) (*route, e
 		HandshakeTimeout: cfg.HandshakeTimeout, SimulateLoss: cfg.SimulateLoss, LANPath: r.kind == discovery.PathLANDirect,
 		Capabilities: capsJSON, StreamSwitch: true, CursorShape: cfg.OnCursorShape != nil, RefInvalidation: true, Calibration: cfg.Calibrate != "",
 		Handlers: transport.Handlers{
-			InputSync:  true,
-			VideoFrame: cc.onFrame,
-			Audio:      cc.onAudio,
+			FileControl: c.fileControl,
+			InputSync:   true,
+			VideoFrame:  cc.onFrame,
+			Audio:       cc.onAudio,
 			Control: func(m wire.Message) {
 				switch m := m.(type) {
 				case *wire.Goodbye:

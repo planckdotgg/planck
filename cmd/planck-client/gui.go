@@ -93,7 +93,7 @@ func runGUI(o options) error {
 	local := &localKeys{}
 	local.update(b.Hotkeys(), b.NeverSend())
 	sys.local, b.onKeys = local, local.update
-	fwd := &inputForwarder{send: b.SendInput, video: video.videoSize, picture: video.picture, lock: ptr, sys: sys, local: local, notify: app.Notify,
+	fwd := &inputForwarder{fileDrag: app.SetFileDropActive, fileDrop: app.DropFiles, send: b.SendInput, video: video.videoSize, picture: video.picture, lock: ptr, sys: sys, local: local, notify: app.Notify,
 		meta: func() windowMeta { return traceWindow(video.win.Load()) }, dock: newDockGuard(newPresentationSys()),
 		fullscreen: func() bool { w := video.win.Load(); return w != nil && !w.IsDestroyed() && w.IsFullScreen() }}
 	fwd.syncInput = func() {

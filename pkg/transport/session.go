@@ -2,6 +2,8 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -68,12 +70,20 @@ type Handlers struct {
 	// Clipboard receives the peer's clipboard items on their own goroutine;
 	// the item is the handler's to keep. Setting it offers
 	// wire.FeatureClipboard.
-	Clipboard func(c *wire.Clip)
+	Clipboard     func(c *wire.Clip)
+	FilesDisabled bool
+	FileControl   func(*Session, wire.Message)
+	FileStream    func(*Session, wire.FileHeader, *quic.ReceiveStream)
 }
 
 // features are the Hello bits a side with these handlers offers.
 func (h Handlers) features() uint32 {
 	f := wire.FeaturePeerState
+	if h.FilesDisabled {
+		f |= wire.FeatureFilesDisabled
+	} else if h.FileControl != nil {
+		f |= wire.FeatureFileTransfer
+	}
 	if h.InputState != nil || h.InputSync {
 		f |= wire.FeatureInputSync
 	}
@@ -220,8 +230,9 @@ type Session struct {
 	}
 	shards shardCount
 
-	clipMu  sync.Mutex
-	clipOut *quic.SendStream
+	clipMu    sync.Mutex
+	clipOut   *quic.SendStream
+	fileSlots chan struct{}
 
 	peerState atomic.Pointer[wire.PeerState]
 
@@ -302,6 +313,7 @@ func newSession(p sessionParams) (*Session, error) {
 		peerFP:       p.peerFP,
 		h:            p.handlers,
 		peerFeatures: p.peerFeatures,
+		fileSlots:    make(chan struct{}, 2),
 		refInv:       p.refInv,
 		serveProbes:  p.serveProbes,
 		peerName:     p.peerName,
@@ -346,8 +358,8 @@ func newSession(p sessionParams) (*Session, error) {
 }
 
 func (s *Session) start() {
-	if s.h.Clipboard != nil {
-		s.wg.Go(s.clipAcceptLoop)
+	if s.h.Clipboard != nil || s.h.FileStream != nil {
+		s.wg.Go(s.uniAcceptLoop)
 	}
 	s.wg.Add(5)
 	go s.recvLoop()
@@ -669,23 +681,114 @@ func (s *Session) SendClipboard(ctx context.Context, c *wire.Clip) error {
 	return nil
 }
 
-func (s *Session) clipAcceptLoop() {
+func (s *Session) uniAcceptLoop() {
 	ctx := s.conn.Context()
 	for {
 		str, err := s.conn.AcceptUniStream(ctx)
 		if err != nil {
 			return
 		}
-		s.wg.Go(func() { s.readClips(str) })
+		s.wg.Go(func() { s.readUni(str) })
 	}
 }
 
-func (s *Session) readClips(str *quic.ReceiveStream) {
+func (s *Session) filesEnabled() bool {
+	return !s.h.FilesDisabled && s.h.FileControl != nil && s.peerFeatures&wire.FeatureFileTransfer != 0
+}
+
+func (s *Session) readUni(str *quic.ReceiveStream) {
+	defer str.CancelRead(0)
+	_ = str.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var kind [1]byte
-	if _, err := io.ReadFull(str, kind[:]); err != nil || kind[0] != wire.StreamClipboard {
-		str.CancelRead(0)
+	if _, err := io.ReadFull(str, kind[:]); err != nil {
 		return
 	}
+	switch kind[0] {
+	case wire.StreamClipboard:
+		if s.h.Clipboard != nil {
+			_ = str.SetReadDeadline(time.Time{})
+			s.readClips(str)
+		}
+	case wire.StreamFileTransfer:
+		if !s.filesEnabled() || s.h.FileStream == nil {
+			return
+		}
+		select {
+		case s.fileSlots <- struct{}{}:
+			defer func() { <-s.fileSlots }()
+		default:
+			return
+		}
+		var hdr wire.FileHeader
+		if binary.Read(str, binary.BigEndian, &hdr) == nil {
+			s.h.FileStream(s, hdr, str)
+		}
+	}
+}
+
+// SendFileStream writes one file and its digest. The receiver confirms publication separately.
+func (s *Session) SendFileStream(ctx context.Context, h wire.FileHeader, r io.Reader) error {
+	if !s.filesEnabled() || s.isHost {
+		return ErrWrongRole
+	}
+	if h.DeclaredSize > wire.MaxFileBytes || h.FileIndex >= wire.MaxFiles {
+		return wire.ErrTooLarge
+	}
+	select {
+	case s.fileSlots <- struct{}{}:
+		defer func() { <-s.fileSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return ErrClosed
+	}
+	str, err := s.conn.OpenUniStreamSync(ctx)
+	if err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { str.CancelWrite(1) })
+	defer stop()
+	complete := false
+	defer func() {
+		if !complete {
+			str.CancelWrite(1)
+		}
+	}()
+	_ = str.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	if _, err = str.Write([]byte{wire.StreamFileTransfer}); err != nil {
+		return err
+	}
+	if err = binary.Write(str, binary.BigEndian, h); err != nil {
+		return err
+	}
+	hash := sha256.New()
+	buf := make([]byte, 64<<10)
+	for left := h.DeclaredSize; left > 0; {
+		part := buf[:min(left, uint64(len(buf)))]
+		if _, err = io.ReadFull(r, part); err != nil {
+			return err
+		}
+		_ = str.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		if _, err = str.Write(part); err != nil {
+			return err
+		}
+		hash.Write(part)
+		left -= uint64(len(part))
+		if left > 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if n, e := r.Read(buf[:1]); n != 0 || e != io.EOF {
+		return errors.New("transfer source changed")
+	}
+	if _, err = str.Write(hash.Sum(nil)); err != nil {
+		return err
+	}
+	complete = true
+	return str.Close()
+}
+
+func (s *Session) readClips(str *quic.ReceiveStream) {
 	for {
 		c, err := wire.ReadClip(str, wire.MaxClip)
 		switch {
@@ -770,6 +873,9 @@ func (s *Session) writeLocked(sealed []byte) error {
 
 // SendControl queues a control message. It does not block.
 func (s *Session) SendControl(m wire.Message) error {
+	if m.Type() >= wire.MsgFileOffer && m.Type() <= wire.MsgFileCancel && !s.filesEnabled() {
+		return ErrWrongRole
+	}
 	select {
 	case <-s.done:
 		return ErrClosed
@@ -1051,6 +1157,11 @@ func (s *Session) ctrlReadLoop() {
 			return
 		}
 		switch m := m.(type) {
+		case *wire.FileOffer, *wire.FileDecision, *wire.FileProgress, *wire.FileCancel:
+			if s.filesEnabled() {
+				s.h.FileControl(s, m)
+			}
+			continue
 		case *wire.InputState:
 			if s.isHost && s.peerFeatures&wire.FeatureInputSync != 0 && s.h.InputState != nil {
 				s.h.InputState(s, m)

@@ -145,6 +145,10 @@ const (
 	FeatureRefInvalidateThrough uint32 = 1 << 15
 	// FeatureDisplayPhase, from a host, says it reads DisplayPhase.
 	FeatureDisplayPhase uint32 = 1 << 16
+	FeatureFileTransfer uint32 = 1 << 20
+	// FeatureFilesDisabled distinguishes a host policy refusal from an old peer
+	// without authorizing any file control frames or streams.
+	FeatureFilesDisabled uint32 = 1 << 21
 )
 
 type AuthMethod uint8
@@ -732,6 +736,14 @@ func newMessage(t MsgType) Message {
 		return &ProbeDone{}
 	case MsgInputState:
 		return &InputState{}
+	case MsgFileOffer:
+		return &FileOffer{}
+	case MsgFileDecision:
+		return &FileDecision{}
+	case MsgFileProgress:
+		return &FileProgress{}
+	case MsgFileCancel:
+		return &FileCancel{}
 	case MsgInputTrace:
 		return &InputTrace{}
 	}

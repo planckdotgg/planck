@@ -40,6 +40,8 @@ type WhoIser interface {
 // HostConfig configures a Host. The zero value of each field is usable;
 // DefaultHostConfig has the production ports.
 type HostConfig struct {
+	FileTransfer    bool
+	FileTransferDir string
 	// ConfigDir holds host.json, the host identity and the paired clients.
 	// Empty uses config.Dir().
 	ConfigDir string
@@ -164,6 +166,7 @@ type HostConfig struct {
 // DefaultHostConfig is the configuration of cmd/planck-host before flags.
 func DefaultHostConfig() HostConfig {
 	return HostConfig{
+		FileTransfer:  true,
 		ListenAddr:    fmt.Sprintf(":%d", config.DefaultControlPort),
 		MediaPort:     config.DefaultMediaPort,
 		DiscoveryAddr: fmt.Sprintf(":%d", discovery.DefaultPort),
@@ -206,6 +209,7 @@ func (c HostConfig) FromStored(s config.HostConfig) HostConfig {
 	}
 	c.Session = SessionSettings{StayAwake: s.StayAwake, LockOnDisconnect: s.LockOnDisconnect, MuteSpeakers: s.MuteSpeakers,
 		PrivacyMode: s.PrivacyMode, IdleTimeout: time.Duration(s.IdleTimeoutMinutes) * time.Minute}
+	c.FileTransfer, c.FileTransferDir = s.FileTransfer, s.FileTransferDir
 	c.Clipboard = ClipboardConfig{}
 	switch s.Clipboard {
 	case config.ClipboardBoth:
@@ -313,6 +317,7 @@ type Host struct {
 	// that is closed rather than published.
 	stopping bool
 	cur      *stream
+	incoming *incomingFiles
 	report   wire.StatsReport
 	lastErr  string
 	sessions atomic.Uint64
@@ -353,6 +358,10 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	}
 	if err := config.SaveHostConfig(dir, stored); err != nil {
 		return nil, err
+	}
+	cfg.FileTransfer = cfg.FileTransfer && stored.FileTransfer
+	if cfg.FileTransferDir == "" {
+		cfg.FileTransferDir = stored.FileTransferDir
 	}
 	cfg.Policy = defaults.Merge(stored.Policy, cfg.Policy)
 	if !stored.AllowTailscaleSameUser {
@@ -483,6 +492,7 @@ func (h *Host) revoke(fps []string) error {
 	if st != nil {
 		fp := st.sess.PeerFingerprint()
 		if fps == nil || slices.Contains(fps, hex.EncodeToString(fp[:])) {
+			h.cancelFilesLocked()
 			h.cur = nil
 		} else {
 			st = nil
@@ -589,6 +599,13 @@ func (h *Host) Start(ctx context.Context) error {
 			Input: h.onInput, InputState: h.reconcileInput,
 			Control: h.onControl,
 		},
+	}
+	if h.cfg.FileTransfer {
+		_ = withDestination(h.cfg.FileTransferDir, func(dir string) error { sweepFiles(dir); return nil })
+		scfg.Handlers.FileControl = h.fileControl
+		scfg.Handlers.FileStream = h.receiveFile
+	} else {
+		scfg.Handlers.FilesDisabled = true
 	}
 	if !h.cfg.NoMic {
 		scfg.Handlers.Mic = h.onMic
@@ -720,6 +737,7 @@ func (h *Host) watchTrust(ctx context.Context) {
 				h.mu.Unlock()
 				continue
 			}
+			h.cancelFilesLocked()
 			h.cur = nil
 			h.mu.Unlock()
 			h.stopWithin(st)
@@ -764,6 +782,7 @@ func (h *Host) acceptLoop(ctx context.Context) {
 		}
 		h.sessions.Add(1)
 		old := h.cur
+		h.cancelFilesLocked()
 		h.cur = st
 		h.mu.Unlock()
 		if old != nil {
@@ -784,6 +803,7 @@ func (h *Host) acceptLoop(ctx context.Context) {
 			}
 			h.mu.Lock()
 			if h.cur == st {
+				h.cancelFilesLocked()
 				h.cur = nil
 			}
 			replaced := h.cur != nil
@@ -1001,6 +1021,7 @@ func (h *Host) preempt(fp [32]byte, name string) error {
 	}
 	h.mu.Lock()
 	st := h.cur
+	h.cancelFilesLocked()
 	h.cur = nil
 	h.mu.Unlock()
 	if st == nil {

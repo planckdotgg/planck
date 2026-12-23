@@ -20,6 +20,8 @@ import (
 // pointer over it, into input events for the host. It runs in the view's
 // build, on the main thread.
 type inputForwarder struct {
+	fileDrag                  func(bool)
+	fileDrop                  func([]string)
 	syncInput, captureChanged func()
 	overlay, suspended        bool
 	blocked                   []mui.KeyCode
@@ -163,6 +165,9 @@ func (f *inputForwarder) view() {
 	c := mui.Current()
 	f.noCursor = mui.NewSignal(false)
 	el := mui.Box().Label("Stream").Style(s.Width(s.Fill), s.Height(s.Fill), s.When(f.noCursor, s.Cursor(s.CursorNone)))
+	if f.fileDrop != nil && f.fileDrag != nil {
+		el.OnFileDragOver(f.fileDrag).OnFileDragMove(func(mui.Point) { f.fileDrag(true) }).OnFileDrop(f.fileDrop)
+	}
 	f.live.Store(true)
 	f.physical = func() []mui.KeyCode { return mui.Untrack(c.CodesDown) }
 	mui.OnCleanup(func() { f.physical = nil; f.noCursor = nil })

@@ -71,7 +71,9 @@ const (
 var clipboards = []string{ClipboardBoth, ClipboardHostToClient, ClipboardClientToHost, ClipboardOff}
 
 type HostConfig struct {
-	HostID string `json:"hostID"`
+	FileTransfer    bool   `json:"fileTransfer"`
+	FileTransferDir string `json:"fileTransferDir,omitempty"`
+	HostID          string `json:"hostID"`
 	// Name is what clients see; empty advertises Hostname().
 	Name string `json:"name"`
 	// ControlPort and MediaPort 0 pick a free port; DiscoveryPort 0 turns
@@ -277,6 +279,7 @@ func (c ClientConfig) OverridesFor(hostID string) defaults.UserOverrides {
 // random HostID and the identity files beside the config.
 func DefaultHostConfig(dir string) HostConfig {
 	return HostConfig{
+		FileTransfer:           true,
 		HostID:                 newHostID(),
 		Name:                   Hostname(),
 		ControlPort:            DefaultControlPort,

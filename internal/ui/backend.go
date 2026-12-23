@@ -833,3 +833,18 @@ type Backend interface {
 	// first; nil when nothing is.
 	CalibrationStatus(hostID string) []CalibrationSummary
 }
+
+type FileStatus struct {
+	ID, Total, Received uint64
+	Count, Completed    int
+	Done                bool
+	Error               string
+}
+
+func (s FileStatus) Visible() bool { return s.ID != 0 || s.Error != "" }
+
+type fileBackend interface {
+	FileRefusal() string
+	SendFiles([]string, func(FileStatus)) (uint64, error)
+	CancelFileTransfer(uint64)
+}

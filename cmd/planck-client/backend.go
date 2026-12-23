@@ -1418,3 +1418,25 @@ func (b *backend) InputTrace() ui.InputTraceStatus {
 	defer b.mu.Unlock()
 	return ui.InputTraceStatus{Dir: inputtrace.Dir(b.dir), File: itrace.Path(), Err: b.traceErr}
 }
+
+func (b *backend) FileRefusal() string {
+	c := b.current()
+	if c == nil {
+		return "Not connected"
+	}
+	return c.FileRefusal()
+}
+
+func (b *backend) SendFiles(paths []string, update func(ui.FileStatus)) (uint64, error) {
+	c := b.current()
+	if c == nil {
+		return 0, errors.New("Not connected")
+	}
+	return c.SendFiles(paths, func(s session.FileStatus) { update(ui.FileStatus(s)) })
+}
+
+func (b *backend) CancelFileTransfer(id uint64) {
+	if c := b.current(); c != nil {
+		c.CancelFileTransfer(id)
+	}
+}
