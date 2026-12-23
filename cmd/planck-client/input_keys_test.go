@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -154,11 +155,17 @@ func TestForwarderStreamEndForgetsKeys(t *testing.T) {
 func TestForwarderLocalChordsEitherSide(t *testing.T) {
 	var got []input.Event
 	f := &inputForwarder{send: func(ev input.Event) { got = append(got, ev) }}
-	for _, held := range [][]uint16{
+	altGrHeld := []uint16{input.KeyLeftControl, input.KeyRightAlt, input.KeyO}
+	cases := [][]uint16{
 		{input.KeyRightControl, input.KeyRightAlt, input.KeyO},
-		{input.KeyLeftControl, input.KeyRightAlt, input.KeyO},
 		{input.KeyRightControl, input.KeyLeftAlt, input.KeyRightShift, input.KeyD},
-	} {
+	}
+	if runtime.GOOS == "windows" {
+		cases = append(cases, []uint16{input.KeyLeftControl, input.KeyLeftAlt, input.KeyO})
+	} else {
+		cases = append(cases, altGrHeld)
+	}
+	for _, held := range cases {
 		got = nil
 		f.keyboard(held, nil)
 		f.keyboard(held[len(held)-1:], nil)
@@ -167,6 +174,14 @@ func TestForwarderLocalChordsEitherSide(t *testing.T) {
 			if modifierBit(ev.Key.Usage) == 0 {
 				t.Errorf("chord %#x: sent %+v", held, ev.Key)
 			}
+		}
+	}
+	if runtime.GOOS == "windows" {
+		got = nil
+		f.keyboard(altGrHeld, nil)
+		f.keyboard(nil, nil)
+		if !slices.ContainsFunc(got, func(ev input.Event) bool { return ev.Key.Usage == input.KeyO && ev.Key.Pressed }) {
+			t.Errorf("Windows AltGr %#x was swallowed instead of forwarded: %v", altGrHeld, keys(got))
 		}
 	}
 	got = nil
