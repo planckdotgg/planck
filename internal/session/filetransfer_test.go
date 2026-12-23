@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -22,11 +23,19 @@ func TestFileSafety(t *testing.T) {
 	}
 	dir := t.TempDir()
 	link := filepath.Join(dir, "link")
+	hasSymlink := true
 	if err := os.Symlink(t.TempDir(), link); err != nil {
-		t.Fatal(err)
+		if runtime.GOOS == "windows" {
+			hasSymlink = false
+			t.Logf("skipping symlink checks on Windows without symlink privilege: %v", err)
+		} else {
+			t.Fatal(err)
+		}
 	}
-	if _, _, err := collectFiles(t.Context(), 1, []string{dir}); err == nil {
-		t.Fatal("followed source symlink")
+	if hasSymlink {
+		if _, _, err := collectFiles(t.Context(), 1, []string{dir}); err == nil {
+			t.Fatal("followed source symlink")
+		}
 	}
 	digest := sha256.Sum256([]byte("abc"))
 	body := append([]byte("abc"), digest[:]...)
@@ -38,10 +47,14 @@ func TestFileSafety(t *testing.T) {
 			t.Fatal("invalid stream accepted")
 		}
 	}
-	if save("link/escape", body) == nil {
-		t.Fatal("followed destination symlink")
+	wantCount := 0
+	if hasSymlink {
+		if save("link/escape", body) == nil {
+			t.Fatal("followed destination symlink")
+		}
+		wantCount = 1
 	}
-	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+	if files, err := os.ReadDir(dir); err != nil || len(files) != wantCount {
 		t.Fatal(files, err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("old"), 0600); err != nil {
