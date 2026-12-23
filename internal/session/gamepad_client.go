@@ -74,6 +74,7 @@ type padLearn struct {
 
 // padOut is what a stream last sent of one pad index.
 type padOut struct {
+	id      int
 	sent    bool
 	state   gamepad.State
 	repeats int
@@ -99,6 +100,7 @@ type GamepadPump struct {
 	// send is the attached stream's, and attach counts attachments so an
 	// old stream's Detach leaves a newer one alone.
 	send       func(input.Event) error
+	unplug     func(int)
 	attach     uint64
 	watchUntil time.Time
 	snap       []PadSnapshot
@@ -131,11 +133,14 @@ func (p *GamepadPump) SetProfile(pr GamepadProfile) {
 // Attach sends each controller's state to send, a stream's SendInput,
 // from now on, as the pad index of its slot. It returns the id Detach
 // takes.
-func (p *GamepadPump) Attach(send func(input.Event) error) uint64 {
+func (p *GamepadPump) Attach(send func(input.Event) error) uint64 { return p.attachStream(send, nil) }
+
+func (p *GamepadPump) attachStream(send func(input.Event) error, unplug func(int)) uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.attach++
 	p.send = send
+	p.unplug = unplug
 	p.rumble, p.rumbleSeq = [input.MaxGamepads]*wire.Rumble{}, [input.MaxGamepads]uint32{}
 	p.startLocked()
 	return p.attach
@@ -150,6 +155,7 @@ func (p *GamepadPump) Detach(id uint64) {
 		return
 	}
 	p.send = nil
+	p.unplug = nil
 	p.rumble = [input.MaxGamepads]*wire.Rumble{}
 	p.mu.Unlock()
 	// The loop sends the neutral states and stops the motors as it sees
@@ -312,7 +318,7 @@ func (p *GamepadPump) run() {
 			return
 		}
 		send, profile, learn, watching := p.send, p.profile, p.learn, now.Before(p.watchUntil)
-		rumble, attach := p.rumble, p.attach
+		rumble, attach, unplug := p.rumble, p.attach, p.unplug
 		p.mu.Unlock()
 		if src == nil {
 			p.idle(learn)
@@ -346,7 +352,7 @@ func (p *GamepadPump) run() {
 					o := &out[slot]
 					switch {
 					case !o.sent || o.state != st:
-						*o = padOut{sent: true, state: st, repeats: padRepeats, at: now}
+						*o = padOut{id: info.ID, sent: true, state: st, repeats: padRepeats, at: now}
 						_ = send(gamepadEvent(slot, st))
 					case o.repeats > 0 && now.Sub(o.at) >= padRepeatEvery:
 						o.repeats--
@@ -379,7 +385,22 @@ func (p *GamepadPump) run() {
 		for slot := range out {
 			if out[slot].sent && !live[slot] {
 				if send != nil {
-					_ = send(gamepadEvent(slot, gamepad.State{}))
+					for range padRepeats {
+						_ = send(gamepadEvent(slot, gamepad.State{}))
+					}
+					if unplug != nil {
+						unplug(slot)
+					}
+					if played[slot] != nil {
+						_ = src.Rumble(out[slot].id, 0, 0)
+					}
+					played[slot], motors[slot] = nil, [2]uint8{}
+					p.mu.Lock()
+					if p.attach == attached {
+						p.rumble[slot] = nil
+						p.rumbleSeq[slot] = 0
+					}
+					p.mu.Unlock()
 				}
 				out[slot] = padOut{}
 			}

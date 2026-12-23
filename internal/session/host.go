@@ -272,6 +272,7 @@ type Host struct {
 	// taken over or ended whose callbacks may still be running; their
 	// input is dropped.
 	inputOwner *transport.Session
+	inputOrder inputOrder
 	retired    map[*transport.Session]struct{}
 	// injMu orders every use of inject against Stop closing it; injClosed
 	// is set once Stop let go of held and closed inject.
@@ -585,7 +586,7 @@ func (h *Host) Start(ctx context.Context) error {
 		DisplayPhase: true,
 		InputTrace:   true,
 		Handlers: transport.Handlers{
-			Input:   h.onInput,
+			Input: h.onInput, InputState: h.reconcileInput,
 			Control: h.onControl,
 		},
 	}
@@ -1147,7 +1148,7 @@ func (h *Host) onInput(from *transport.Session, in wire.Input) {
 		h.traceInputEnd(traced, false, nil)
 	}
 	if h.inject != nil {
-		injected, err := h.injectHeld(from, ev)
+		injected, err := h.injectHeld(from, in.Seq, ev)
 		if traced != nil {
 			h.traceInputEnd(traced, injected, err)
 		}
@@ -1167,7 +1168,7 @@ func (h *Host) onInput(from *transport.Session, in wire.Input) {
 // injector, another session owns the input, from was retired, or the
 // gamepad settings drop it. Checking and noting under injMu keeps a press,
 // or a Ctrl+Alt+Del, from landing after its client's keys were let go of.
-func (h *Host) injectHeld(from *transport.Session, ev input.Event) (bool, error) {
+func (h *Host) injectHeld(from *transport.Session, seq uint32, ev input.Event) (bool, error) {
 	h.injMu.Lock()
 	defer h.injMu.Unlock()
 	if h.injClosed {
@@ -1177,6 +1178,13 @@ func (h *Host) injectHeld(from *transport.Session, ev input.Event) (bool, error)
 		return false, nil
 	}
 	h.inputOwner = from
+	if from != nil && from.PeerFeatures()&wire.FeatureInputSync != 0 && !h.inputOrder.accept(seq, ev) {
+		return false, nil
+	}
+	return h.injectLocked(ev)
+}
+
+func (h *Host) injectLocked(ev input.Event) (bool, error) {
 	h.secureAttention(ev)
 	if ev.Type == input.TypeGamepad {
 		if dropped, err := h.injectGamepad(ev); dropped || err != nil {
@@ -1186,6 +1194,14 @@ func (h *Host) injectHeld(from *transport.Session, ev input.Event) (bool, error)
 		return false, err
 	}
 	h.held.Note(ev)
+	if ev.Type == input.TypeMouseButton {
+		bit := uint8(1) << ev.Button.Button
+		if ev.Button.Pressed {
+			h.inputOrder.down |= bit
+		} else {
+			h.inputOrder.down &^= bit
+		}
+	}
 	return true, nil
 }
 
@@ -1228,6 +1244,7 @@ func (h *Host) retireLocked(sess *transport.Session) {
 		return
 	}
 	h.inputOwner = nil
+	h.inputOrder = inputOrder{}
 	if h.inject != nil && !h.injClosed {
 		h.releaseLocked()
 	}
@@ -1270,6 +1287,7 @@ func (h *Host) closeInput() {
 }
 
 func (h *Host) releaseLocked() {
+	h.inputOrder.down = 0
 	for _, ev := range h.held.Release() {
 		if err := h.inject.Inject(ev); err != nil {
 			h.logf("planck: let go of %+v: %v", ev, err)
@@ -1455,4 +1473,86 @@ func (h *Host) Stop() {
 		h.setStarted(false)
 		close(h.done)
 	})
+}
+
+// Control and datagram streams race. A newer edge wins only for its own
+// control: mouse motion cannot invalidate a keyboard release snapshot.
+type inputStamp struct {
+	seq uint32
+	set bool
+}
+
+func (s *inputStamp) advance(seq uint32) bool {
+	if s.set && int32(seq-s.seq) <= 0 {
+		return false
+	}
+	s.seq, s.set = seq, true
+	return true
+}
+
+type inputOrder struct {
+	barrier inputStamp
+	keys    [256]inputStamp
+	buttons [input.ButtonX2 + 1]inputStamp
+	pads    [input.MaxGamepads]inputStamp
+	down    uint8
+}
+
+func (o *inputOrder) accept(seq uint32, ev input.Event) bool {
+	switch ev.Type {
+	case input.TypeKey:
+		return ev.Key.Usage < 256 && o.keys[ev.Key.Usage].advance(seq)
+	case input.TypeMouseButton:
+		return o.buttons[ev.Button.Button].advance(seq)
+	case input.TypeGamepad:
+		return o.pads[ev.Gamepad.Index].advance(seq)
+	}
+	return !o.barrier.set || int32(seq-o.barrier.seq) > 0
+}
+
+func (h *Host) reconcileInput(from *transport.Session, m *wire.InputState) {
+	h.injMu.Lock()
+	defer h.injMu.Unlock()
+	if h.injClosed || h.inject == nil || from != h.inputOwner || !h.inputOrder.barrier.advance(m.Seq) {
+		return
+	}
+	var keys [256]bool
+	for _, u := range m.Keys {
+		keys[u] = true
+	}
+	apply := func(ev input.Event) {
+		if _, err := h.injectLocked(ev); err != nil {
+			h.inputErr.Add(1)
+		}
+	}
+	for b := input.ButtonLeft; b <= input.ButtonX2; b++ {
+		bit := uint8(1) << b
+		if h.inputOrder.buttons[b].advance(m.Seq) && (h.inputOrder.down^m.Buttons)&bit != 0 {
+			apply(input.Event{Type: input.TypeMouseButton, Button: input.MouseButton{Button: b, Pressed: m.Buttons&bit != 0}})
+		}
+	}
+	// Release normal keys before modifiers and press modifiers before keys.
+	for pass := 0; pass < 2; pass++ {
+		for u := uint16(1); u < 256; u++ {
+			mod := u >= input.KeyLeftControl && u <= input.KeyRightGUI
+			if (mod == keys[u]) != (pass == 0) || !h.inputOrder.keys[u].advance(m.Seq) || h.held.KeyDown(u) == keys[u] {
+				continue
+			}
+			mods := h.held.Modifiers()
+			if mod {
+				bit := uint8(1) << (u - input.KeyLeftControl)
+				if keys[u] {
+					mods |= bit
+				} else {
+					mods &^= bit
+				}
+			}
+			apply(input.Event{Type: input.TypeKey, Key: input.KeyEvent{Usage: u, Pressed: keys[u], Modifiers: mods}})
+		}
+	}
+	for i := range input.MaxGamepads {
+		if m.Detached&(1<<i) != 0 && h.inputOrder.pads[i].advance(m.Seq) {
+			apply(input.Event{Type: input.TypeGamepad, Gamepad: input.GamepadState{Index: uint8(i)}})
+		}
+	}
 }

@@ -730,6 +730,8 @@ func newMessage(t MsgType) Message {
 		return &ProbeRequest{}
 	case MsgProbeDone:
 		return &ProbeDone{}
+	case MsgInputState:
+		return &InputState{}
 	case MsgInputTrace:
 		return &InputTrace{}
 	}
@@ -829,4 +831,51 @@ func (d *decoder) json() []byte {
 		return nil
 	}
 	return append([]byte(nil), d.take(int(n))...)
+}
+
+// FeatureInputSync advertises reliable input barriers alongside input datagrams.
+const FeatureInputSync uint32 = 1 << 19
+const MsgInputState MsgType = 25
+
+// InputState supersedes key and mouse edges through Seq. Detached marks
+// gamepad slots to neutralize, not slots whose state is otherwise unchanged.
+type InputState struct {
+	Seq      uint32
+	Keys     []uint16
+	Buttons  uint8
+	Detached uint16
+}
+
+func (*InputState) Type() MsgType { return MsgInputState }
+
+func (m *InputState) appendBody(b []byte) []byte {
+	b = binary.BigEndian.AppendUint32(b, m.Seq)
+	b = append(b, m.Buttons)
+	b = binary.BigEndian.AppendUint16(b, m.Detached)
+	b = append(b, byte(len(m.Keys)))
+	for _, u := range m.Keys {
+		b = binary.BigEndian.AppendUint16(b, u)
+	}
+	return b
+}
+
+func (m *InputState) decodeBody(d *decoder) {
+	m.Seq = d.u32()
+	m.Buttons = d.u8()
+	m.Detached = d.u16()
+	n := int(d.u8())
+	if m.Buttons & ^uint8(0x3e) != 0 || len(d.b) != 2*n {
+		d.bad = true
+		return
+	}
+	var seen [256]bool
+	for range n {
+		u := d.u16()
+		if u == 0 || u > 255 || seen[u] {
+			d.bad = true
+			return
+		}
+		seen[u] = true
+		m.Keys = append(m.Keys, u)
+	}
 }

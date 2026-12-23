@@ -60,9 +60,11 @@ type Handlers struct {
 	Mic func(h wire.AudioHeader, payload []byte)
 	// Input receives the client's input (host only), with the session it
 	// came on.
-	Input   func(s *Session, in wire.Input)
-	Rumble  func(r wire.Rumble)
-	Control func(m wire.Message)
+	Input      func(s *Session, in wire.Input)
+	InputState func(*Session, *wire.InputState)
+	InputSync  bool
+	Rumble     func(r wire.Rumble)
+	Control    func(m wire.Message)
 	// Clipboard receives the peer's clipboard items on their own goroutine;
 	// the item is the handler's to keep. Setting it offers
 	// wire.FeatureClipboard.
@@ -72,6 +74,9 @@ type Handlers struct {
 // features are the Hello bits a side with these handlers offers.
 func (h Handlers) features() uint32 {
 	f := wire.FeaturePeerState
+	if h.InputState != nil || h.InputSync {
+		f |= wire.FeatureInputSync
+	}
 	if h.Clipboard != nil {
 		f |= wire.FeatureClipboard
 	}
@@ -1046,6 +1051,11 @@ func (s *Session) ctrlReadLoop() {
 			return
 		}
 		switch m := m.(type) {
+		case *wire.InputState:
+			if s.isHost && s.peerFeatures&wire.FeatureInputSync != 0 && s.h.InputState != nil {
+				s.h.InputState(s, m)
+			}
+			continue
 		case *wire.PLI:
 			s.stats.pliRecv.Add(1)
 			if s.isHost {

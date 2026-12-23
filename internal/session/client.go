@@ -56,6 +56,8 @@ type Quality struct {
 
 // ClientConfig configures a Client.
 type ClientConfig struct {
+	// OnReconnecting reports a stalled or recovering route from the route monitor.
+	OnReconnecting func(bool)
 	// ConfigDir holds client.json (the pinned hosts) and the client
 	// identity. Empty uses config.Dir().
 	ConfigDir string
@@ -147,7 +149,7 @@ const (
 	raceTimeout = 5 * time.Second
 	// rerouteFor is how long a stream that lost its route tries the
 	// others before it ends.
-	rerouteFor = 10 * time.Second
+	rerouteFor = 20 * time.Second
 )
 
 // Target says where to connect: discovery candidates, raced LAN direct
@@ -330,11 +332,17 @@ type conn struct {
 	frames chan *frameBuf
 	free   chan *frameBuf
 
-	jb       *audio.JitterBuffer
-	player   audio.Player
-	gain     *atomic.Uint64
-	mic      *micSender
-	inputSeq atomic.Uint32
+	jb     *audio.JitterBuffer
+	player audio.Player
+	gain   *atomic.Uint64
+	mic    *micSender
+
+	// Serialize the sequence frontier, its held state and route changes.
+	inputSeq        atomic.Uint32
+	inputMu         sync.Mutex
+	inputState      wire.InputState
+	routeGeneration uint64
+	pendingSync     bool
 
 	mu        sync.Mutex
 	e2e       *window
@@ -459,8 +467,9 @@ func (c *Client) Connect(ctx context.Context, t Target) error {
 	c.mu.Unlock()
 	c.syncInputTrace(cc.live.Load())
 	cc.wg.Go(func() { c.watchRoutes(cc, t) })
+	cc.wg.Go(cc.syncHeld)
 	if p := c.cfg.Gamepads; p != nil {
-		id := p.Attach(c.SendInput)
+		id := p.attachStream(cc.sendInput, cc.detachPad)
 		cc.wg.Go(func() {
 			select {
 			case <-cc.done:
@@ -715,6 +724,7 @@ func (c *Client) dialRoute(ctx context.Context, cc *conn, r resolved) (*route, e
 		HandshakeTimeout: cfg.HandshakeTimeout, SimulateLoss: cfg.SimulateLoss, LANPath: r.kind == discovery.PathLANDirect,
 		Capabilities: capsJSON, StreamSwitch: true, CursorShape: cfg.OnCursorShape != nil, RefInvalidation: true, Calibration: cfg.Calibrate != "",
 		Handlers: transport.Handlers{
+			InputSync:  true,
 			VideoFrame: cc.onFrame,
 			Audio:      cc.onAudio,
 			Control: func(m wire.Message) {
@@ -1009,7 +1019,15 @@ func (c *Client) watchRoutes(cc *conn, t Target) {
 			lan = append(lan, cand)
 		}
 	}
-	tick := time.NewTicker(min(rc.ProbeInterval, rc.StallTimeout) / 4)
+	tick := time.NewTicker(min(250*time.Millisecond, min(rc.ProbeInterval, rc.StallTimeout)/4))
+	shown := false
+	notice := func(on bool) {
+		if shown != on && c.cfg.OnReconnecting != nil {
+			shown = on
+			c.cfg.OnReconnecting(on)
+		}
+	}
+	defer notice(false)
 	defer tick.Stop()
 
 	var (
@@ -1032,6 +1050,7 @@ func (c *Client) watchRoutes(cc *conn, t Target) {
 				return
 			}
 			c.logf("planck: %s route to %s dropped: %v", rt.kind, rt.addr, rt.sess.Err())
+			notice(true)
 			if err := c.reroute(cc, t, rt); err != nil {
 				cc.end(err)
 				return
@@ -1043,14 +1062,18 @@ func (c *Client) watchRoutes(cc *conn, t Target) {
 		now := time.Now()
 		if n := c.activity(rt.sess); n != heard {
 			heard, heardAt = n, now
+			notice(false)
 		} else if now.Sub(heardAt) >= rc.StallTimeout {
 			c.logf("planck: %s route to %s stalled for %v", rt.kind, rt.addr, now.Sub(heardAt).Round(time.Millisecond))
+			notice(true)
 			if err := c.reroute(cc, t, rt); err != nil {
 				cc.end(err)
 				return
 			}
 			moved()
 			continue
+		} else if now.Sub(heardAt) >= time.Second {
+			notice(true)
 		}
 		c.mu.Lock()
 		preferLAN := c.cfg.Route.PreferLAN
@@ -1650,11 +1673,51 @@ func (c *Client) SendInput(ev input.Event) error {
 	if cc == nil {
 		return ErrNotConnected
 	}
+	return cc.sendInput(ev)
+}
+
+func (cc *conn) sendInput(ev input.Event) error {
 	in, err := toWire(ev)
 	if err != nil {
 		return err
 	}
+	cc.inputMu.Lock()
+	defer cc.inputMu.Unlock()
 	in.Seq = cc.inputSeq.Add(1)
+	st := &cc.inputState
+	switch ev.Type {
+	case input.TypeKey:
+		u := ev.Key.Usage
+		if u > 0 && u < 256 {
+			i := slices.Index(st.Keys, u)
+			if i < 0 && in.Down {
+				st.Keys = append(st.Keys, u)
+			} else if i >= 0 && !in.Down {
+				st.Keys = slices.Delete(st.Keys, i, i+1)
+			}
+		}
+	case input.TypeMouseButton:
+		bit := uint8(1) << in.Button
+		if in.Down {
+			st.Buttons |= bit
+		} else {
+			st.Buttons &^= bit
+		}
+	case input.TypeGamepad:
+		st.Detached &^= 1 << in.Pad
+	}
+	if (ev.Type == input.TypeKey || ev.Type == input.TypeMouseButton) && !in.Down && len(st.Keys) == 0 && st.Buttons == 0 {
+		// Give short taps a head start over the reliable stream. A later
+		// edge is reflected in the snapshot when it actually goes out.
+		gen := cc.routeGeneration
+		time.AfterFunc(12*time.Millisecond, func() {
+			cc.inputMu.Lock()
+			defer cc.inputMu.Unlock()
+			if gen == cc.routeGeneration && cc.ctx.Err() == nil {
+				cc.syncLocked()
+			}
+		})
+	}
 	in.Timestamp = transport.Mono()
 	if err := cc.session().SendInput(in); err != nil {
 		return err
@@ -2007,7 +2070,13 @@ func (cc *conn) applyUpdate(rt *route, m wire.Message, logf func(string, ...any)
 func (cc *conn) goLive(rt *route, logf func(string, ...any)) *route {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	cc.inputMu.Lock()
 	old := cc.live.Swap(rt)
+	cc.routeGeneration++
+	if old != nil {
+		cc.syncLocked()
+	}
+	cc.inputMu.Unlock()
 	rt.isLive = true
 	for _, m := range rt.pending {
 		cc.applyUpdate(rt, m, logf)
@@ -2106,5 +2175,55 @@ func (c *Client) Disconnect() {
 	c.mu.Unlock()
 	if cc != nil {
 		cc.close()
+	}
+}
+
+// SyncInput sends a barrier even if the local view had no held input.
+func (c *Client) SyncInput() {
+	c.mu.Lock()
+	cc := c.conn
+	c.mu.Unlock()
+	if cc != nil {
+		cc.inputMu.Lock()
+		cc.syncLocked()
+		cc.inputMu.Unlock()
+	}
+}
+
+func (cc *conn) detachPad(slot int) {
+	cc.inputMu.Lock()
+	defer cc.inputMu.Unlock()
+	cc.inputState.Detached |= 1 << slot
+	cc.syncLocked()
+}
+
+func (cc *conn) syncLocked() {
+	sess := cc.session()
+	if sess.PeerFeatures()&wire.FeatureInputSync == 0 {
+		return
+	}
+	m := cc.inputState
+	m.Seq = cc.inputSeq.Add(1)
+	m.Keys = slices.Clone(m.Keys)
+	cc.pendingSync = sess.SendControl(&m) != nil
+	if !cc.pendingSync {
+		cc.inputState.Detached = 0
+	}
+}
+
+func (cc *conn) syncHeld() {
+	tick := time.NewTicker(150 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-cc.ctx.Done():
+			return
+		case <-tick.C:
+			cc.inputMu.Lock()
+			if cc.pendingSync || len(cc.inputState.Keys) > 0 || cc.inputState.Buttons != 0 {
+				cc.syncLocked()
+			}
+			cc.inputMu.Unlock()
+		}
 	}
 }
