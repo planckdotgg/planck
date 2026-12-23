@@ -1087,7 +1087,16 @@ func (s *Session) ctrlWriteLoop() {
 				s.shutdown(fmt.Errorf("transport: control write: %w", err))
 				return
 			}
-			if _, bye := m.(*wire.Goodbye); bye {
+			if bye, ok := m.(*wire.Goodbye); ok {
+				// QUIC close can discard queued stream bytes. Give a reasoned
+				// goodbye time to reach the peer and trigger its own close.
+				if bye.Message != "" {
+					select {
+					case <-s.done:
+						return
+					case <-time.After(250 * time.Millisecond):
+					}
+				}
 				s.shutdown(ErrClosed)
 				return
 			}

@@ -55,6 +55,9 @@ type ServerConfig struct {
 	// Negotiate.
 	Capabilities func() []byte
 	Resolve      func(ResolveRequest) (ResolveResult, error)
+	// BeforeMedia runs after successful negotiation and before binding
+	// the media socket, so a host can free a fixed port for takeover.
+	BeforeMedia func(fp [32]byte, peerName string) error
 	// Resize offers wire.FeatureResize: the Control handler takes
 	// wire.Resize.
 	Resize bool
@@ -100,6 +103,7 @@ type ServerConfig struct {
 // maxHandshakes bounds the handshakes in flight; a connection over it is
 // refused at once.
 const maxHandshakes = 8
+const maxHandshakesPerIP = 3
 
 var (
 	// ErrServerClosed is what Accept returns once Close was called.
@@ -116,10 +120,13 @@ type Server struct {
 	ln   *quic.Listener
 	name atomic.Pointer[string]
 
-	ctx     context.Context
-	cancel  context.CancelFunc
-	slots   chan struct{}
-	results chan accepted
+	ctx      context.Context
+	cancel   context.CancelFunc
+	slotMu   sync.Mutex
+	slots    map[netip.Addr]int
+	inFlight int
+	pinMu    sync.Mutex
+	results  chan accepted
 	// dead closes when the listener stops accepting; deadErr says why.
 	dead    chan struct{}
 	deadErr error
@@ -144,7 +151,7 @@ func Listen(addr string, cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	sv := &Server{cfg: cfg, ln: ln, slots: make(chan struct{}, maxHandshakes),
+	sv := &Server{cfg: cfg, ln: ln, slots: make(map[netip.Addr]int),
 		results: make(chan accepted, maxHandshakes), dead: make(chan struct{})}
 	sv.ctx, sv.cancel = context.WithCancel(context.Background())
 	sv.SetName(cfg.Name)
@@ -216,6 +223,27 @@ func (sv *Server) Accept(ctx context.Context) (*Session, error) {
 	return nil, fmt.Errorf("transport: control listener stopped: %w", sv.deadErr)
 }
 
+func (sv *Server) reserve(ip netip.Addr) bool {
+	sv.slotMu.Lock()
+	defer sv.slotMu.Unlock()
+	if sv.inFlight >= maxHandshakes || sv.slots[ip] >= maxHandshakesPerIP {
+		return false
+	}
+	sv.inFlight++
+	sv.slots[ip]++
+	return true
+}
+
+func (sv *Server) release(ip netip.Addr) {
+	sv.slotMu.Lock()
+	defer sv.slotMu.Unlock()
+	sv.inFlight--
+	sv.slots[ip]--
+	if sv.slots[ip] == 0 {
+		delete(sv.slots, ip)
+	}
+}
+
 func (sv *Server) acceptConns() {
 	defer close(sv.dead)
 	for {
@@ -224,9 +252,8 @@ func (sv *Server) acceptConns() {
 			sv.deadErr = err
 			return
 		}
-		select {
-		case sv.slots <- struct{}{}:
-		default:
+		ip := conn.RemoteAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
+		if !sv.reserve(ip) {
 			_ = conn.CloseWithError(1, "host busy")
 			select {
 			case sv.results <- accepted{err: &HandshakeError{Remote: conn.RemoteAddr(), Err: ErrHandshakeBusy}}:
@@ -235,7 +262,7 @@ func (sv *Server) acceptConns() {
 			continue
 		}
 		sv.handshakes.Go(func() {
-			defer func() { <-sv.slots }()
+			defer sv.release(ip)
 			s, err := sv.handshake(sv.ctx, conn)
 			if err != nil {
 				go lingerClose(conn)
@@ -259,11 +286,16 @@ func (sv *Server) handshake(parent context.Context, conn *quic.Conn) (*Session, 
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	ctrl, err := conn.AcceptStream(ctx)
+	authCtx, finishAuth := context.WithTimeout(ctx, 5*time.Second)
+	defer finishAuth()
+	ctrl, err := conn.AcceptStream(authCtx)
 	if err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { ctrl.CancelRead(0); ctrl.CancelWrite(0) })
+	abort := func() { ctrl.CancelRead(0); ctrl.CancelWrite(0) }
+	stop := context.AfterFunc(ctx, abort)
+	stopAuth := context.AfterFunc(authCtx, abort)
+	defer stopAuth()
 	defer stop()
 
 	var hello *wire.Hello
@@ -303,11 +335,15 @@ func (sv *Server) handshake(parent context.Context, conn *quic.Conn) (*Session, 
 		return nil, err
 	}
 
-	identity, fp, err := sv.authenticate(ctx, conn, ctrl)
+	identity, fp, err := sv.authenticate(authCtx, conn, ctrl)
 	if err != nil {
 		return nil, err
 	}
 
+	if !stopAuth() {
+		return nil, authCtx.Err()
+	}
+	finishAuth()
 	withCaps := features&hello.Features&wire.FeatureCapabilities != 0
 	var peerCaps []byte
 	if withCaps {
@@ -365,6 +401,14 @@ func (sv *Server) handshake(parent context.Context, conn *quic.Conn) (*Session, 
 	ua, err := net.ResolveUDPAddr("udp", mediaAddr)
 	if err != nil {
 		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if sv.cfg.BeforeMedia != nil {
+		if err := sv.cfg.BeforeMedia(fp, hello.Name); err != nil {
+			return nil, err
+		}
 	}
 	udp, err := listenUDP(ua, remote.Addr())
 	if err != nil {
@@ -475,6 +519,13 @@ func (sv *Server) authenticate(ctx context.Context, conn *quic.Conn, ctrl *quic.
 	}
 	var resp wire.AuthResponse
 	if req.Method == wire.AuthPIN && sv.cfg.PIN != nil {
+		// Serialize verification through authorization so a concurrent request
+		// cannot reuse a PIN rotated by the previous attempt.
+		sv.pinMu.Lock()
+		defer sv.pinMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return "", fp, err
+		}
 		if pin := sv.cfg.PIN(); pin != "" {
 			want, err := pinProof(tlsState.ExportKeyingMaterial, pin, wire.RoleClient)
 			if err != nil {

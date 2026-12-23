@@ -282,8 +282,11 @@ type Host struct {
 	closeVDD     func() error
 	logf         func(string, ...any)
 
-	pinMu sync.Mutex
-	pin   string
+	pinMu       sync.Mutex
+	pin         string
+	pinNow      func() time.Time
+	pinAttempts map[netip.Addr]pinFailures
+	globalPIN   pinFailures
 	// requireLANPIN pairs an unpaired client on a LAN address only by the
 	// PIN, never by its Tailscale identity.
 	requireLANPIN bool
@@ -379,7 +382,8 @@ func NewHost(cfg HostConfig) (*Host, error) {
 		cfg.FPS = 60
 	}
 	h := &Host{inputTrace: newTracer[inputTraceRow](traceInputEnv), itrace: hostTrace{t: inputtrace.Host}, cfg: cfg, dir: dir, hostID: stored.HostID, cert: cert, fp: transport.CertFingerprint(cert), pairs: pairs,
-		whois: cfg.WhoIs, open: cfg.OpenVideo, logf: cfg.Logf, pin: cfg.PIN, requireLANPIN: stored.RequirePINForLAN,
+		whois: cfg.WhoIs, open: cfg.OpenVideo, logf: cfg.Logf, requireLANPIN: stored.RequirePINForLAN,
+		pin: cfg.PIN, pinNow: time.Now, pinAttempts: make(map[netip.Addr]pinFailures),
 		listen: transport.Listen, done: make(chan struct{}), stopWait: defaultStopWait}
 	if h.logf == nil {
 		h.logf = log.Printf
@@ -473,17 +477,11 @@ func (h *Host) RevokeAllClients() error { return h.revoke(nil) }
 
 func (h *Host) revoke(fps []string) error {
 	gone, err := h.pairs.remove(fps)
-	if err != nil {
-		return err
-	}
-	if fps != nil && len(gone) == 0 {
-		return ErrNotPaired
-	}
 	h.mu.Lock()
 	st := h.cur
 	if st != nil {
 		fp := st.sess.PeerFingerprint()
-		if slices.Contains(gone, hex.EncodeToString(fp[:])) {
+		if fps == nil || slices.Contains(fps, hex.EncodeToString(fp[:])) {
 			h.cur = nil
 		} else {
 			st = nil
@@ -491,7 +489,13 @@ func (h *Host) revoke(fps []string) error {
 	}
 	h.mu.Unlock()
 	if st != nil {
-		h.stopStream(st)
+		h.stopWithin(st)
+	}
+	if err != nil {
+		return fmt.Errorf("session: could not save revocation: %w", err)
+	}
+	if fps != nil && len(gone) == 0 {
+		return ErrNotPaired
 	}
 	return nil
 }
@@ -503,7 +507,7 @@ func LoadPairedClients(dir string) (map[string]PairedClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	return p.list(), nil
+	return p.clients, nil
 }
 
 // RevokePairedClients is Host.RevokeClient, or with fingerprints nil
@@ -570,6 +574,7 @@ func (h *Host) Start(ctx context.Context) error {
 		Authorize:    h.authorize,
 		PIN:          h.PIN,
 		Negotiate:    h.negotiate,
+		BeforeMedia:  h.preempt,
 		MediaAddr:    net.JoinHostPort(mediaHost, fmt.Sprint(h.cfg.MediaPort)),
 		FECMinLoss:   h.cfg.FECMinLoss,
 		SimulateLoss: h.cfg.SimulateLoss,
@@ -619,6 +624,7 @@ func (h *Host) Start(ctx context.Context) error {
 		}
 	}
 	h.wg.Go(func() { h.acceptLoop(ctx) })
+	h.wg.Go(func() { h.watchTrust(ctx) })
 	h.setStarted(true)
 	return nil
 }
@@ -692,6 +698,34 @@ func beaconAddrs(port uint16) []netip.AddrPort {
 	return dst
 }
 
+// A separate settings process can revoke the active client.
+func (h *Host) watchTrust(ctx context.Context) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			st := h.current()
+			if st == nil {
+				continue
+			}
+			if _, ok := h.pairs.lookup(st.sess.PeerFingerprint()); ok {
+				continue
+			}
+			h.mu.Lock()
+			if h.cur != st {
+				h.mu.Unlock()
+				continue
+			}
+			h.cur = nil
+			h.mu.Unlock()
+			h.stopWithin(st)
+		}
+	}
+}
+
 func (h *Host) acceptLoop(ctx context.Context) {
 	for {
 		sess, err := h.srv.Load().Accept(ctx)
@@ -716,19 +750,23 @@ func (h *Host) acceptLoop(ctx context.Context) {
 			sess.Close()
 			return
 		}
+		st := newStream(h, sess)
+		h.mu.Lock()
 		if _, ok := h.pairs.lookup(sess.PeerFingerprint()); !ok {
+			h.mu.Unlock()
+			if st.mic != nil {
+				st.mic.cancel()
+			}
 			// Revoked between its handshake and here.
 			sess.Close()
 			continue
 		}
 		h.sessions.Add(1)
-		st := newStream(h, sess)
-		h.mu.Lock()
 		old := h.cur
 		h.cur = st
 		h.mu.Unlock()
 		if old != nil {
-			h.stopWithin(old)
+			h.takeover(old, sess.PeerName())
 		}
 		calibration := st.calibrate != ""
 		if !calibration {
@@ -891,20 +929,75 @@ func (h *Host) fail(format string, args ...any) {
 	h.logf("planck: %s", msg)
 }
 
-// authorize trusts, in order: a paired certificate, a PIN proven on this
-// connection (which pairs the certificate), and a device of the host's own
-// Tailscale user (which pairs it too).
-func (h *Host) authorize(ctx context.Context, info transport.AuthInfo) (string, error) {
-	id, err := h.trust(ctx, info)
-	if err == nil {
-		// The media port is fixed, so the current client's socket must close
-		// before this handshake binds it.
-		h.preempt()
-	}
-	return id, err
+type pinFailures struct {
+	count int
+	until time.Time
 }
 
-func (h *Host) preempt() {
+func (h *Host) rotatePINLocked() {
+	if h.cfg.PIN != "" {
+		return
+	}
+	for {
+		pin, err := newPIN()
+		if err != nil {
+			h.pin = ""
+			return
+		}
+		if pin != h.pin {
+			h.pin = pin
+			return
+		}
+	}
+}
+
+func (h *Host) checkPIN(info transport.AuthInfo) error {
+	h.pinMu.Lock()
+	defer h.pinMu.Unlock()
+	now := h.pinNow()
+	ip := info.RemoteAddr.Addr().Unmap()
+	local := h.pinAttempts[ip]
+	if now.Before(h.globalPIN.until) || now.Before(local.until) {
+		return errors.New("wrong PIN")
+	}
+	if info.PINVerified {
+		delete(h.pinAttempts, ip)
+		for addr, failure := range h.pinAttempts {
+			if now.Sub(failure.until) > time.Minute {
+				delete(h.pinAttempts, addr)
+			}
+		}
+		h.globalPIN = pinFailures{}
+		return nil
+	}
+	local.count++
+	local.until = now
+	h.globalPIN.count++
+	if local.count >= 3 {
+		local.until = now.Add(time.Second << (local.count - 3))
+	}
+	h.pinAttempts[ip] = local
+	if local.count >= 5 || h.globalPIN.count >= 5 {
+		h.rotatePINLocked()
+		h.globalPIN = pinFailures{until: now.Add(time.Minute)}
+		clear(h.pinAttempts)
+	}
+	return errors.New("wrong PIN")
+}
+
+func (h *Host) authorize(ctx context.Context, info transport.AuthInfo) (string, error) {
+	if info.Method == wire.AuthPIN {
+		if err := h.checkPIN(info); err != nil {
+			return "", err
+		}
+	}
+	return h.trust(ctx, info)
+}
+
+func (h *Host) preempt(fp [32]byte, name string) error {
+	if _, ok := h.pairs.lookup(fp); !ok {
+		return ErrNotPaired
+	}
 	h.mu.Lock()
 	st := h.cur
 	h.cur = nil
@@ -913,34 +1006,45 @@ func (h *Host) preempt() {
 		// What is held is from a client that already left, whose stream
 		// may not have let go yet; the one authorizing has sent nothing.
 		h.retireInput(nil)
-		return
+		return nil
 	}
+	h.takeover(st, name)
+	return nil
+}
+
+func (h *Host) takeover(st *stream, name string) {
+	name = strings.Join(strings.Fields(name), " ")
+	if name == "" {
+		name = "another client"
+	}
+	msg := fmt.Sprintf("taken over by %.80s", name)
+	_ = st.sess.SendControl(&wire.Goodbye{Reason: wire.GoodbyeNormal, Message: msg})
 	h.stopWithin(st)
 }
 
 func (h *Host) trust(ctx context.Context, info transport.AuthInfo) (string, error) {
 	name := info.DeviceName
 	now := time.Now()
-	if c, ok := h.pairs.lookup(info.ClientFingerprint); ok {
-		if err := h.pairs.seen(info.ClientFingerprint, now); err != nil {
+	c, ok, err := h.pairs.seen(info.ClientFingerprint, now)
+	if ok {
+		if err != nil {
 			h.logf("planck: note when %s was last seen: %v", c.Name, err)
 		}
 		return "paired:" + c.Name, nil
 	}
-	if info.PINVerified {
+	if err != nil {
+		return "", err
+	}
+	if info.Method == wire.AuthPIN && info.PINVerified {
 		if err := h.pairs.add(info.ClientFingerprint, PairedClient{Name: name, Method: "pin", PairedAt: now, LastSeen: now}); err != nil {
 			return "", err
 		}
-		if h.cfg.PIN == "" {
-			if pin, err := newPIN(); err == nil {
-				h.pinMu.Lock()
-				h.pin = pin
-				h.pinMu.Unlock()
-			}
-		}
+		h.pinMu.Lock()
+		h.rotatePINLocked()
+		h.pinMu.Unlock()
 		return "pin:" + name, nil
 	}
-	if h.whois != nil && !h.cfg.NoTailscale && !(h.requireLANPIN && isLANAddr(info.RemoteAddr.Addr())) {
+	if info.Method == wire.AuthTailscale && h.whois != nil && !h.cfg.NoTailscale && !(h.requireLANPIN && isLANAddr(info.RemoteAddr.Addr())) {
 		id, err := h.whois.WhoIs(ctx, info.RemoteAddr.String())
 		if err == nil && id.IsSameUser {
 			if err := h.pairs.add(info.ClientFingerprint, PairedClient{Name: name, Method: "tailscale:" + id.LoginName, PairedAt: now, LastSeen: now}); err != nil {
@@ -968,6 +1072,9 @@ func isLANAddr(a netip.Addr) bool {
 func (h *Host) negotiate(req wire.SessionConfig) (wire.SessionConfig, error) {
 	c := h.cfg
 	acc := req
+	if req.Codec > wire.CodecPyroWave || req.Chroma > wire.Chroma444 {
+		return acc, errors.New("invalid codec or chroma")
+	}
 	switch {
 	case c.Codec != 0:
 		acc.Codec = codecToWire(c.Codec)

@@ -518,7 +518,7 @@ func (a *App) pairedTable(f *settingsFrame) {
 			mui.Row().Style(style.Width(style.Fill), style.MinHeight(32), style.Align(style.Center), style.Gap(6)).Children(func() {
 				mui.DynamicOn(func() bool { return revoking() == "*" }, func(all bool) {
 					if all {
-						caption("Revoke every device? Each pairs again with the code.").Style(style.TextColor(theme.RoleText2), style.Grow(1), style.Shrink(1))
+						caption("Revoke all? Even tailnet devices will need the pairing code.").Style(style.TextColor(theme.RoleText2), style.Grow(1), style.Shrink(1))
 						cardButton(ctaDisconnect, "Revoke all", "Confirm revoke all", nil).Style(style.Height(24)).OnClick(func() { a.revoke("*") })
 						cardButton(ctaMuted, "Cancel", "Keep every device", nil).Style(style.Height(24)).OnClick(func() {
 							a.set.revoking = ""
@@ -527,7 +527,7 @@ func (a *App) pairedTable(f *settingsFrame) {
 						return
 					}
 					mui.Icon(theme.IconShieldCheck).Style(style.Width(12), style.Height(12), style.TextColor(theme.RoleDirect))
-					caption("marks a device trusted through your tailnet.").Style(style.Grow(1), style.Shrink(1))
+					caption("marks tailnet devices. All revoked devices need the pairing code.").Style(style.Grow(1), style.Shrink(1))
 					textLink("Revoke all", theme.RoleFault, func() {
 						a.set.revoking, a.set.revokeErr = "*", ""
 						a.bump()
