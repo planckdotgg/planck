@@ -45,7 +45,9 @@ export PLANCK_DIST_DIR=dist
 scripts/bundle-macos.sh --arch "$arch"
 app="dist/macos-$arch/Planck.app"
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")
-dmg="dist/planck-$version-macos-$arch.dmg"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+dmg="$work/planck-$version-macos-$arch.dmg"
 
 notarize_file() {
   local file=$1 auth result status
@@ -54,31 +56,27 @@ notarize_file() {
   else
     auth=(--keychain-profile "$PLANCK_NOTARY_PROFILE")
   fi
-  result=$(mktemp)
+  result="$work/notary.json"
   # notarytool can exit 0 for a rejected upload, so the status comes from the result.
-  xcrun notarytool submit "$file" "${auth[@]}" --wait --output-format json > "$result" || true
-  status=$(plutil -extract status raw -o - "$result" 2>/dev/null || true)
-  if [[ "$status" != "Accepted" ]]; then
+  if ! xcrun notarytool submit "$file" "${auth[@]}" --wait --output-format json > "$result" ||
+     ! status=$(plutil -extract status raw -o - "$result") || [[ "$status" != "Accepted" ]]; then
     echo "error: notarization status of $file is '${status:-unknown}'." >&2
     cat "$result" >&2
-    rm -f "$result"
     exit 1
   fi
-  rm -f "$result"
 }
 
 if [[ $notarize -eq 1 ]]; then
   echo "==> notarize the app (uploads it to Apple)"
-  zip="dist/planck-notarize-$arch.zip"
-  rm -f "$zip"
+  zip="$work/Planck.zip"
   ditto -c -k --keepParent "$app" "$zip"
   notarize_file "$zip"
-  rm -f "$zip"
   xcrun stapler staple "$app"
+  xcrun stapler validate "$app"
+  spctl --assess --type execute -v "$app"
 fi
 
 echo "==> $dmg"
-rm -f "$dmg"
 made=0
 if command -v create-dmg >/dev/null; then
   if create-dmg \
@@ -96,20 +94,21 @@ if command -v create-dmg >/dev/null; then
     made=1
   else
     echo "warning: create-dmg failed; building a plain DMG with hdiutil" >&2
-    rm -f "$dmg" dist/rw.*.dmg
   fi
 fi
 if [[ $made -eq 0 ]]; then
-  stage=$(mktemp -d)
-  trap 'rm -rf "$stage"' EXIT
+  stage="$work/stage"
+  mkdir "$stage"
   ditto "$app" "$stage/Planck.app"
   ln -s /Applications "$stage/Applications"
   # One step: macOS 27 fails "hdiutil convert" with "Resource temporarily unavailable".
   hdiutil create -volname Planck -srcfolder "$stage" -fs APFS -format ULMO -ov "$dmg" >/dev/null
 fi
+hdiutil verify -nocache "$dmg" >/dev/null
 
 if [[ "$identity" != "-" ]]; then
   codesign --force --timestamp -s "$identity" "$dmg"
+  codesign --verify --strict "$dmg"
 fi
 if [[ $notarize -eq 1 ]]; then
   echo "==> notarize the DMG (uploads it to Apple)"
@@ -119,6 +118,8 @@ if [[ $notarize -eq 1 ]]; then
   spctl --assess --type open --context context:primary-signature -v "$dmg"
 fi
 
-(cd dist && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
+name=$(basename "$dmg")
+(cd "$work" && shasum -a 256 "$name" > "$name.sha256")
+mv "$dmg" "$dmg.sha256" dist/
 echo "==> release files:"
-/bin/ls -lh "$dmg" "$dmg.sha256"
+/bin/ls -lh "dist/$name" "dist/$name.sha256"

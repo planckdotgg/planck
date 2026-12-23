@@ -20,7 +20,7 @@ No release file contains a driver. The virtual audio drivers (`drivers/audio/win
 
 ## Secrets (one time)
 
-Signing is optional: without the secrets, the workflow builds and publishes unsigned files and logs a warning. Unsigned DMGs are blocked by Gatekeeper (the user must right-click › Open or clear the quarantine attribute), and SmartScreen warns about the unsigned installer. Set the secrets before the first public release.
+Signing is optional: without the secrets, the workflow builds and publishes unsigned files and logs a warning. Gatekeeper can block downloaded unsigned builds, and SmartScreen warns about the unsigned installer. Set the secrets before the first public release.
 
 Set each secret on `planckdotgg/planck` (Settings › Secrets and variables › Actions, or `gh secret set NAME --repo planckdotgg/planck`). Keep each source in 1Password and set it from there with `op read`, checking that `op read` printed a value first: `gh secret set` also accepts empty input.
 
@@ -129,9 +129,6 @@ A version with a suffix (`0.2.0-rc.1`) is published as a prerelease and never be
 ## Build the release files locally
 
 ```sh
-scripts/release-macos.sh --skip-sign                     # unsigned DMG for this Mac's arch
-scripts/release-macos.sh --arch amd64 --skip-sign        # the Intel DMG
-PLANCK_SIGN_IDENTITY="Developer ID Application: …" PLANCK_NOTARY_PROFILE=<profile> scripts/release-macos.sh
 scripts/bundle-linux.sh                                  # both Linux tarballs, from any OS
 ```
 
@@ -143,7 +140,21 @@ dotnet tool install --global wix --version 5.0.2 --allow-roll-forward
 powershell -ExecutionPolicy Bypass -File scripts\bundle-windows.ps1 -Installer
 ```
 
-`release-macos.sh` uses `create-dmg` when it is installed (`brew install create-dmg`) and plain `hdiutil` otherwise. With a Developer ID identity it notarizes the app and the DMG unless `--skip-notarize` is given, with an App Store Connect key (`APPLE_API_KEY_PATH`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`) or a `notarytool` keychain profile (`PLANCK_NOTARY_PROFILE`). Everything goes to `dist/`, which git ignores.
+### macOS: build and check both DMGs
+
+Run on a Mac with Go and Xcode. For a local test, sign the app ad hoc and leave the disk image unsigned. Neither command uploads anything to Apple.
+
+```sh
+scripts/release-macos.sh --arch arm64 --skip-sign --skip-notarize
+scripts/release-macos.sh --arch amd64 --skip-sign --skip-notarize
+(cd dist && shasum -a 256 -c *.dmg.sha256)
+```
+
+For distribution, export `PLANCK_SIGN_IDENTITY` (the Developer ID Application identity) and either `PLANCK_NOTARY_PROFILE` (a `notarytool` keychain profile) or `APPLE_API_KEY_PATH`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID`. Run both builds without the skip flags. `--skip-notarize` alone keeps signing enabled but skips notarization and Gatekeeper assessment.
+
+`bundle-macos.sh` signs `planck-host` before `Planck.app` and verifies the nested signatures. `release-macos.sh` notarizes and staples the app before packaging it with `create-dmg` or, if unavailable or unsuccessful, `hdiutil`. It verifies the image, signs it, verifies its signature and submits it separately to Apple. Both submissions must return `Accepted`, pass `stapler validate` after stapling and pass `spctl` assessment. The final DMG and its SHA-256 sidecar go in the git-ignored `dist/` directory.
+
+**Install:** Drag `Planck.app` to Applications. No `.pkg` or system driver is required for normal streaming. On the host, grant Screen & System Audio Recording for ScreenCaptureKit and system audio, and Accessibility for remote input. Audio capture uses a Core Audio process tap when available and falls back to ScreenCaptureKit. On the client, allow Microphone if forwarding voice. To present that voice as an input to other apps on a Mac host, install a compatible virtual audio device separately. The experimental `drivers/audio/darwin` plug-in is not in the DMG. An installer would not replace the user's macOS privacy grants.
 
 ### Windows deployment
 
