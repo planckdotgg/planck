@@ -73,6 +73,9 @@ Name: "{autodesktop}\Planck"; Filename: "{app}\planck-client.exe"; Tasks: deskto
 Filename: "{app}\planck-client.exe"; Description: "{cm:LaunchProgram,Planck}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+var
+  Prepared: Boolean;
+
 function RunHelper(Path, Action: String): Boolean;
 var
   Status: Integer;
@@ -93,24 +96,43 @@ begin
     Result := 'All-users installs require the default Program Files folder.';
     exit;
   end;
+  if Prepared then exit;
   if WizardIsTaskSelected('service') or FileExists(ExpandConstant('{app}\service-setup.exe')) then begin
     ExtractTemporaryFile('service-setup.exe');
-    if not RunHelper(ExpandConstant('{tmp}\service-setup.exe'), 'stop') then
+    Prepared := RunHelper(ExpandConstant('{tmp}\service-setup.exe'), 'prepare');
+    if not Prepared then begin
+      RunHelper(ExpandConstant('{tmp}\service-setup.exe'), 'rollback');
       Result := 'Could not stop PlanckHost. Check the service and retry.';
+    end;
   end;
 end;
 
 procedure ConfigureService;
 begin
-  if not IsAdminInstallMode then exit;
-  if WizardIsTaskSelected('service') then begin
-    if not RunHelper(ExpandConstant('{app}\service-setup.exe'), 'install') then
+  if Prepared and WizardIsTaskSelected('service') then
+    if not RunHelper(ExpandConstant('{tmp}\service-setup.exe'), 'install') then
       RaiseException('PlanckHost setup failed. Check ProgramData\Planck\host\logs and retry.');
-  end else if FileExists(ExpandConstant('{app}\service-setup.exe')) then begin
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+begin
+  if (Step <> ssPostInstall) or not Prepared then exit;
+  if WizardIsTaskSelected('service') then begin
+    if not RunHelper(ExpandConstant('{tmp}\service-setup.exe'), 'commit') then
+      RaiseException('Could not finalize PlanckHost setup.');
+  end else begin
     if not RunHelper(ExpandConstant('{tmp}\service-setup.exe'), 'remove') then
       RaiseException('Could not remove PlanckHost.');
     DeleteFile(ExpandConstant('{app}\service-setup.exe'));
   end;
+  Prepared := False;
+end;
+
+procedure DeinitializeSetup;
+begin
+  if Prepared then
+    if not RunHelper(ExpandConstant('{tmp}\service-setup.exe'), 'rollback') then
+      Log('Could not restore PlanckHost. Check the service before retrying.');
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);

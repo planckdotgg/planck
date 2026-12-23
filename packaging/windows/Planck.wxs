@@ -1,12 +1,15 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Planck" Manufacturer="Planck" Version="$(var.AppVersionNumeric)"
            UpgradeCode="026EE7B9-2E3C-4DED-B0F8-C504014DC068" Scope="perMachine" InstallerVersion="500">
-    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+    <MajorUpgrade Schedule="afterInstallExecute" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Planck is installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="INNOINSTALLED">
       <RegistrySearch Id="InnoSearch" Root="HKLM" Bitness="always64" Type="raw"
                       Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{BECD0868-50DC-4CC9-8F60-630048643082}_is1" Name="UninstallString" />
+    </Property>
+    <Property Id="PREVIOUSSERVICE">
+      <RegistrySearch Id="ServiceSearch" Root="HKLM" Bitness="always64" Type="raw" Key="Software\Planck" Name="Service" />
     </Property>
     <Launch Condition="Installed OR NOT INNOINSTALLED" Message="Uninstall the Planck EXE package before installing the MSI." />
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -26,7 +29,6 @@
         </Component>
         <Component Id="HostService">
           <RegistryValue Root="HKLM" Key="Software\Planck" Name="Service" Type="integer" Value="1" KeyPath="yes" />
-          <ServiceControl Name="PlanckHost" Stop="both" Remove="uninstall" Wait="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
@@ -42,13 +44,21 @@
       <ComponentRef Id="HostService" />
     </Feature>
     <Binary Id="ServiceSetup" SourceFile="$(var.SourceDir)\..\service-setup.exe" />
-    <CustomAction Id="InstallHost" BinaryRef="ServiceSetup" ExeCommand="install [UserSID]"
-                  Execute="deferred" Impersonate="no" Return="check" />
-    <CustomAction Id="RollbackHost" BinaryRef="ServiceSetup" ExeCommand="remove"
-                  Execute="rollback" Impersonate="no" Return="check" />
+    <!-- The incoming product owns major upgrades. Keep SCM registration intact
+         until commit, and restore the previous run state after file rollback. -->
+    <CustomAction Id="PrepareHost" BinaryRef="ServiceSetup" ExeCommand="prepare" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RollbackHost" BinaryRef="ServiceSetup" ExeCommand="rollback" Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="StopNewHost" BinaryRef="ServiceSetup" ExeCommand="quiesce" Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="InstallHost" BinaryRef="ServiceSetup" ExeCommand="install [UserSID]" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="CommitHost" BinaryRef="ServiceSetup" ExeCommand="commit" Execute="commit" Impersonate="no" Return="check" />
+    <CustomAction Id="RemoveHost" BinaryRef="ServiceSetup" ExeCommand="remove" Execute="commit" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
-      <Custom Action="RollbackHost" Before="InstallHost" Condition="$HostService=3 AND ?HostService&lt;&gt;3" />
-      <Custom Action="InstallHost" Before="InstallFinalize" Condition="$HostService=3" />
+      <Custom Action="RollbackHost" Before="PrepareHost" Condition="NOT UPGRADINGPRODUCTCODE AND ($HostService=3 OR ($HostService=2 AND ?HostService=3) OR (WIX_UPGRADE_DETECTED AND PREVIOUSSERVICE))" />
+      <Custom Action="PrepareHost" Before="RemoveFiles" Condition="NOT UPGRADINGPRODUCTCODE AND ($HostService=3 OR ($HostService=2 AND ?HostService=3) OR (WIX_UPGRADE_DETECTED AND PREVIOUSSERVICE))" />
+      <Custom Action="StopNewHost" Before="InstallHost" Condition="$HostService=3" />
+      <Custom Action="InstallHost" Before="CommitHost" Condition="$HostService=3" />
+      <Custom Action="CommitHost" Before="RemoveHost" Condition="$HostService=3" />
+      <Custom Action="RemoveHost" Before="InstallExecute" Condition="NOT UPGRADINGPRODUCTCODE AND (($HostService=2 AND ?HostService=3) OR ($HostService&lt;&gt;3 AND WIX_UPGRADE_DETECTED AND PREVIOUSSERVICE))" />
     </InstallExecuteSequence>
   </Package>
 </Wix>

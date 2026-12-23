@@ -12,6 +12,7 @@ import (
 
 	"github.com/planckdotgg/planck/internal/winsvc"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -62,7 +63,7 @@ func profile(args []string) (string, error) {
 }
 
 func run(args []string) error {
-	if len(args) == 0 || (args[0] != "stop" && args[0] != "remove" && args[0] != "install") {
+	if len(args) == 0 {
 		return errors.New("invalid service action")
 	}
 	root, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
@@ -79,6 +80,7 @@ func run(args []string) error {
 	if err != nil && !errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 		return err
 	}
+	var dir string
 	if s != nil {
 		defer s.Close()
 		c, err := s.Config()
@@ -89,24 +91,109 @@ func run(args []string) error {
 		if err != nil || len(argv) < 2 || !strings.EqualFold(argv[0], exe) || argv[1] != "service" {
 			return errors.New("another installation owns PlanckHost")
 		}
-		if err := stop(s); err != nil {
+		if len(argv) < 4 || argv[2] != "-config" || !filepath.IsAbs(argv[3]) || !strings.EqualFold(c.ServiceStartName, "LocalSystem") {
+			return errors.New("unsupported PlanckHost configuration")
+		}
+		dir = argv[3]
+	}
+	// Span the installer's file-copy phase without replacing the existing SCM
+	// entry. Keep only the previous state, never paths or arguments, in HKLM.
+	key, _, err := registry.CreateKey(registry.LOCAL_MACHINE, `SOFTWARE\Planck`, registry.QUERY_VALUE|registry.SET_VALUE|registry.WOW64_64KEY)
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+	const state = "HostBeforeSetup"
+	switch args[0] {
+	case "prepare":
+		prior := "absent"
+		if s != nil {
+			st, err := s.Query()
+			if err != nil {
+				return err
+			}
+			prior = "stopped"
+			if st.State != svc.Stopped && st.State != svc.StopPending {
+				prior = "running"
+			}
+		}
+		if err := key.SetStringValue(state, prior); err != nil {
 			return err
 		}
-	}
-	switch args[0] {
-	case "stop":
+		if s != nil {
+			return stop(s)
+		}
 		return nil
 	case "remove":
 		if s != nil {
-			return s.Delete()
+			if err := stop(s); err != nil {
+				return err
+			}
+			if err := s.Delete(); err != nil {
+				return err
+			}
+		}
+		fallthrough
+	case "commit":
+		err := key.DeleteValue(state)
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		return err
+	case "quiesce":
+		if s != nil {
+			return stop(s)
 		}
 		return nil
+	}
+	prior, _, err := key.GetStringValue(state)
+	if err != nil {
+		if args[0] == "rollback" && errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if args[0] == "rollback" {
+		if s != nil {
+			switch prior {
+			case "absent":
+				if err := stop(s); err != nil {
+					return err
+				}
+				if err := s.Delete(); err != nil {
+					return err
+				}
+			case "running":
+				if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+					return err
+				}
+				if err := wait(s, svc.Running, ""); err != nil {
+					return err
+				}
+			}
+		}
+		return key.DeleteValue(state)
+	}
+	if args[0] != "install" {
+		return errors.New("invalid service action")
+	}
+	if s != nil {
+		if prior == "stopped" {
+			return nil
+		}
+		if prior != "running" {
+			return errors.New("PlanckHost changed during setup")
+		}
+		return start(s, dir)
+	}
+	if prior != "absent" {
+		return errors.New("PlanckHost disappeared during setup")
 	}
 	from, err := profile(args[1:])
 	if err != nil {
 		return err
 	}
-	dir, err := winsvc.PrepareConfig(from)
+	dir, err = winsvc.PrepareConfig(from)
 	if err != nil {
 		return err
 	}
@@ -116,23 +203,14 @@ func run(args []string) error {
 		ErrorControl:     mgr.ErrorNormal,
 		DisplayName:      "Planck Host",
 		ServiceStartName: "LocalSystem",
-		BinaryPathName:   windows.ComposeCommandLine([]string{exe, "service", "-config", dir}),
 	}
-	fresh := s == nil
-	if fresh {
-		s, err = m.CreateService(winsvc.ServiceName, exe, cfg, "service", "-config", dir)
-		if err != nil {
-			return err
-		}
-		defer s.Close()
-	} else if err := s.UpdateConfig(cfg); err != nil {
+	s, err = m.CreateService(winsvc.ServiceName, exe, cfg, "service", "-config", dir)
+	if err != nil {
 		return err
 	}
+	defer s.Close()
 	if err := start(s, dir); err != nil {
-		if fresh {
-			err = errors.Join(err, s.Delete())
-		}
-		return err
+		return errors.Join(err, stop(s), s.Delete())
 	}
 	return nil
 }
@@ -184,16 +262,29 @@ func start(s *mgr.Service, dir string) (err error) {
 		return exec.Command(filepath.Join(sys, "schtasks.exe"), append([]string{action, "/TN", `\Planck Host`}, args...)...).Run()
 	}
 	marker := ""
-	if task("/Query") == nil {
-		if err = task("/End"); err != nil {
+	legacy := task("/Query") == nil
+	if legacy || windows.WTSGetActiveConsoleSessionId() != 0xffffffff {
+		marker = filepath.Join(dir, "host.ready")
+		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		marker = filepath.Join(dir, "host.ready")
+	}
+	if legacy {
+		host, errLookup := legacyHost(sys)
+		if errLookup != nil {
+			return errLookup
+		}
+		// /End can fail for an idle task. A cmd/conhost child can also
+		// survive it; match only the host beside this task's run-host.cmd.
+		_ = task("/End")
 		defer func() {
 			if err != nil {
 				err = errors.Join(err, stop(s), task("/Run"))
 			}
 		}()
+		if err = stopLegacyHost(host); err != nil {
+			return err
+		}
 	}
 	if err = s.Start(); err != nil {
 		return err
@@ -201,7 +292,7 @@ func start(s *mgr.Service, dir string) (err error) {
 	if err = wait(s, svc.Running, marker); err != nil {
 		return err
 	}
-	if marker != "" {
+	if legacy {
 		return task("/Delete", "/F")
 	}
 	return nil

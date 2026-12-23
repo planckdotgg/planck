@@ -154,6 +154,8 @@ For distribution, export `PLANCK_SIGN_IDENTITY` (the Developer ID Application id
 
 `bundle-macos.sh` signs `planck-host` before `Planck.app` and verifies the nested signatures. `release-macos.sh` notarizes and staples the app before packaging it with `create-dmg` or, if unavailable or unsuccessful, `hdiutil`. It verifies the image, signs it, verifies its signature and submits it separately to Apple. Both submissions must return `Accepted`, pass `stapler validate` after stapling and pass `spctl` assessment. The final DMG and its SHA-256 sidecar go in the git-ignored `dist/` directory.
 
+The custom Finder background is `packaging/macos/background.tiff`: 600×400 at 72 dpi and 1200×800 at 144 dpi, both 600×400 points. Mount each image and check the arrow lines up between the app and Applications at y=190; a plain window indicates the `hdiutil` fallback.
+
 **Install:** Drag `Planck.app` to Applications. No `.pkg` or system driver is required for normal streaming. On the host, grant Screen & System Audio Recording for ScreenCaptureKit and system audio, and Accessibility for remote input. Audio capture uses a Core Audio process tap when available and falls back to ScreenCaptureKit. On the client, allow Microphone if forwarding voice. To present that voice as an input to other apps on a Mac host, install a compatible virtual audio device separately. The experimental `drivers/audio/darwin` plug-in is not in the DMG. An installer would not replace the user's macOS privacy grants.
 
 ### Windows deployment
@@ -163,5 +165,7 @@ Without `-Installer` the script builds just the portable zip. With it, each of t
 - The EXE offers all users by default (`/ALLUSERS`, one elevation request). Uncheck the recommended service task or use `/MERGETASKS="!service"` for app-only setup. `/CURRENTUSER` uses `%LOCALAPPDATA%\Programs\Planck` without a service or elevation.
 - MSI installs both programs in `%ProgramFiles%\Planck` for all users (`ALLUSERS=1`). For managed app-only deployment use `msiexec /i planck-<v>-windows-x64.msi ADDLOCAL=App /qn` from an elevated shell. The default features are `App,Service`. Uninstall before switching between machine-wide EXE and MSI.
 - `PlanckHost` runs automatically as LocalSystem with restart recovery. The service owns hosting, including input on elevated windows and capture of the secure desktop. On first setup it copies host settings, keys and pairings from the installing administrator's `%APPDATA%\planck`. MSI only imports the initiating administrator's active console profile, not another user's data during unattended deployment. Keep a backup before upgrading. `%ProgramData%\Planck\host` is restricted to SYSTEM and Administrators and survives uninstall. A legacy `Planck Host` task is retired only after the worker signals readiness. If handover fails, check `host\logs` and the task before retrying.
+
+- Upgrades keep the service command line, config path, start mode and stopped/running state. Canceling setup restores the previous run state. With an active console, check `host.ready` in the service config directory; without one, the service waits for a console session.
 
 For an install of your own checkout rather than a release, see [Local development install](../README.md#local-development-install).
