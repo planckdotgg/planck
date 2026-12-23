@@ -464,9 +464,10 @@ func (b *board) Write(it Item) error {
 				err = errors.New("clipboard: SetClipboardData failed")
 			}
 		}
-		// Sample before releasing ownership to another writer.
-		b.lastSeq, _, _ = procGetSequenceNumber.Call()
 		procCloseClipboard.Call()
+		// The listener sees this write as one update, or none yet: either
+		// way it is not another app's change.
+		b.lastSeq, _, _ = procGetSequenceNumber.Call()
 	})
 	if doErr != nil {
 		return doErr
