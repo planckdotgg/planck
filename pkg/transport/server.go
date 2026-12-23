@@ -91,8 +91,10 @@ type ServerConfig struct {
 	// Path overrides the path guessed from the client's address.
 	Path ratectl.Path
 	// FECMinLoss keeps parity for at least this loss rate on clean paths.
-	FECMinLoss       float64
-	Handlers         Handlers
+	FECMinLoss float64
+	Handlers   Handlers
+	// AllowFiles snapshots host policy for both Hello and session handlers.
+	AllowFiles       func() bool
 	PingInterval     time.Duration
 	HandshakeTimeout time.Duration
 	// SimulateLoss drops this fraction of outgoing media datagrams, for
@@ -306,7 +308,11 @@ func (sv *Server) handshake(parent context.Context, conn *quic.Conn) (*Session, 
 		_ = wire.WriteMessage(ctrl, &wire.Goodbye{Reason: wire.GoodbyeProtocolError, Message: "unsupported version"})
 		return nil, fmt.Errorf("client hello version %d role %d", hello.Version, hello.Role)
 	}
-	features := wire.FeatureInputDedup | sv.cfg.Handlers.features()
+	handlers := sv.cfg.Handlers
+	if sv.cfg.AllowFiles != nil && !sv.cfg.AllowFiles() {
+		handlers.FilesDisabled = true
+	}
+	features := wire.FeatureInputDedup | handlers.features()
 	if sv.cfg.Handlers.Mic != nil {
 		features |= wire.FeatureMic
 	}
@@ -447,7 +453,7 @@ func (sv *Server) handshake(parent context.Context, conn *quic.Conn) (*Session, 
 		maxDgram:     maxDgram,
 		identity:     identity,
 		peerFP:       fp,
-		handlers:     sv.cfg.Handlers,
+		handlers:     handlers,
 		udp:          udp,
 		pingInterval: sv.cfg.PingInterval,
 		simLoss:      sv.cfg.SimulateLoss,

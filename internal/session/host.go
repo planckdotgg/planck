@@ -315,14 +315,15 @@ type Host struct {
 	mu sync.Mutex
 	// stopping is set once Stop runs, so a listener opened again after
 	// that is closed rather than published.
-	stopping bool
-	cur      *stream
-	incoming *incomingFiles
-	report   wire.StatsReport
-	lastErr  string
-	sessions atomic.Uint64
-	inputs   atomic.Uint64
-	inputErr atomic.Uint64
+	stopping     bool
+	cur          *stream
+	incoming     *incomingFiles
+	filesAllowed atomic.Bool
+	report       wire.StatsReport
+	lastErr      string
+	sessions     atomic.Uint64
+	inputs       atomic.Uint64
+	inputErr     atomic.Uint64
 	// absMoves counts the absolute moves injected, and absTarget holds
 	// the last one's, X in the high half, for warpCapture.
 	absMoves  atomic.Uint32
@@ -333,7 +334,7 @@ type Host struct {
 
 	caps hostCapsCache
 	vdd  vddManager
-	clip *clipSync
+	clip atomic.Pointer[clipSync]
 
 	sys  hostSys
 	pads hostPads
@@ -600,22 +601,22 @@ func (h *Host) Start(ctx context.Context) error {
 			Control: h.onControl,
 		},
 	}
+	h.filesAllowed.Store(h.cfg.FileTransfer)
 	if h.cfg.FileTransfer {
 		_ = withDestination(h.cfg.FileTransferDir, func(dir string) error { sweepFiles(dir); return nil })
-		scfg.Handlers.FileControl = h.fileControl
-		scfg.Handlers.FileStream = h.receiveFile
-	} else {
-		scfg.Handlers.FilesDisabled = true
 	}
+	scfg.AllowFiles = h.filesAllowed.Load
+	scfg.Handlers.FileControl = h.fileControl
+	scfg.Handlers.FileStream = h.receiveFile
 	if !h.cfg.NoMic {
 		scfg.Handlers.Mic = h.onMic
 	}
 	h.startTrace()
 	h.openInput()
-	if h.cfg.Clipboard.any() {
-		h.clip = openClipSync(h.cfg.OpenClipboard, h.cfg.Clipboard, h.liveSession, h.peerReceivesClipboard, h.logf)
-		if h.clip != nil {
-			scfg.Handlers.Clipboard = h.clip.incoming
+	h.SetClipboard(h.cfg.Clipboard)
+	scfg.Handlers.Clipboard = func(c *wire.Clip) {
+		if sync := h.clip.Load(); sync != nil {
+			sync.incoming(c)
 		}
 	}
 	if h.cfg.OpenVideo == nil || h.cfg.Capabilities != nil {
@@ -676,7 +677,6 @@ func (h *Host) openInput() {
 func (h *Host) abortStart() {
 	h.closeInput()
 	h.closeClipboard()
-	h.clip = nil
 	h.stopTrace()
 }
 
@@ -1426,10 +1426,17 @@ func (h *Host) micStatus() (audio.VirtualMic, string) {
 
 // SetClipboard changes what the host shares, at once.
 func (h *Host) SetClipboard(c ClipboardConfig) {
-	if h.clip == nil {
+	h.mu.Lock()
+	if h.stopping {
+		h.mu.Unlock()
 		return
 	}
-	h.clip.setConfig(c)
+	if sync := h.clip.Load(); sync != nil {
+		sync.setConfig(c)
+	} else if c.any() {
+		h.clip.Store(openClipSync(h.cfg.OpenClipboard, c, h.liveSession, h.peerReceivesClipboard, h.logf))
+	}
+	h.mu.Unlock()
 	if st := h.current(); st != nil {
 		st.sendPeerState()
 	}
@@ -1445,15 +1452,15 @@ func (h *Host) Stats() HostStats {
 	if st != nil {
 		st.fill(&out)
 	}
-	if h.clip != nil {
-		out.Clipboard = h.clip.stats()
+	if sync := h.clip.Load(); sync != nil {
+		out.Clipboard = sync.stats()
 	}
 	return out
 }
 
 func (h *Host) closeClipboard() {
-	if h.clip != nil {
-		h.clip.close()
+	if sync := h.clip.Swap(nil); sync != nil {
+		sync.close()
 	}
 }
 

@@ -138,11 +138,20 @@ func (a *App) hostsScreen() {
 				a.pairingPanel(k.tailnet)
 			}
 		})
-		connectErr := func() string { return locked(a, func() string { return a.connectErr }) }
-		mui.Show(func() bool { return connectErr() != "" }, func() {
-			mui.Row().Style(style.Width(style.Fill), style.Padding(theme.Space3, theme.Space4), style.Radius(theme.RadiusSm),
-				style.BorderWidth(1), style.BorderColor(theme.RoleFault)).Children(func() {
-				label(func() string { return "Could not connect: " + connectErr() }).Style(style.TextColor(theme.RoleFault))
+		connectErr := func() error { return locked(a, func() error { return a.connectErr }) }
+		mui.Show(func() bool { return connectErr() != nil }, func() {
+			mui.Column().Style(style.Width(style.Fill), style.Gap(theme.Space2), style.Padding(theme.Space3, theme.Space4), style.Radius(theme.RadiusSm), style.BorderWidth(1), style.BorderColor(theme.RoleFault)).Children(func() {
+				label(func() string {
+					if err := connectErr(); err != nil {
+						return "Could not connect: " + err.Error()
+					}
+					return ""
+				}).Style(style.Width(style.Fill), style.TextColor(theme.RoleFault))
+				mui.DynamicOn(func() *PairAgainError { e, _ := connectErr().(*PairAgainError); return e }, func(e *PairAgainError) {
+					if e != nil {
+						button(buttonSecondary, "Forget & pair again", false).OnClick(func() { a.runConnect(e.Mismatch.HostID, e.Mismatch.HostID, false, e.PairAgain) })
+					}
+				})
 			})
 		})
 		mui.Show(func() bool { return len(a.hosts()) == 0 }, a.hostsEmpty, a.hostsGrid)

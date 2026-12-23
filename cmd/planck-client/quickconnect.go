@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -123,13 +125,36 @@ func (b *backend) quickConnect(target string) (string, error) {
 		}
 		return "", ui.ErrUnknownHost
 	}
+	var matches []quickMatch
 	for _, h := range hosts {
 		if strings.EqualFold(h.Name, q.text) || strings.EqualFold(h.AdvertisedName, q.text) {
-			return h.ID, nil
+			addr := cmp.Or(h.Address, h.LANAddress, h.TailscaleAddress)
+			route := h.PathKind.String()
+			if !h.Online {
+				route = "offline"
+				if ap, err := netip.ParseAddrPort(addr); err == nil {
+					route = kindOf(ap.Addr()).String()
+				}
+			}
+			matches = append(matches, quickMatch{h.ID, h.Name, route, addr})
 		}
 	}
-	if ip, ok := magicDNS(b.finder.tailnetStatus(), q.text); ok {
-		return withDefaultPort(ip.String()), nil
+	for _, peer := range magicDNS(b.finder.tailnetStatus(), q.text) {
+		for _, h := range hosts {
+			if peer.address == h.Address || peer.address == h.TailscaleAddress {
+				peer.id = h.ID
+				break
+			}
+		}
+		if !slices.ContainsFunc(matches, func(m quickMatch) bool { return m.id == peer.id }) {
+			matches = append(matches, peer)
+		}
+	}
+	if len(matches) > 1 {
+		return "", &ambiguousHostError{q.text, matches}
+	}
+	if len(matches) == 1 {
+		return matches[0].id, nil
 	}
 	if strings.Contains(q.text, ".") {
 		return q.text, nil
@@ -137,25 +162,41 @@ func (b *backend) quickConnect(target string) (string, error) {
 	return "", ui.ErrUnknownHost
 }
 
-// magicDNS finds the tailnet peer called name, by its MagicDNS name, its
-// first label, or its machine name, and returns its first IPv4 address,
-// else its first address.
-func magicDNS(st *tailscale.Status, name string) (netip.Addr, bool) {
-	if st == nil {
-		return netip.Addr{}, false
+type quickMatch struct{ id, name, route, address string }
+type ambiguousHostError struct {
+	name    string
+	matches []quickMatch
+}
+
+func (e *ambiguousHostError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Several hosts match %q. Enter an address or host ID:", e.name)
+	for _, m := range e.matches {
+		fmt.Fprintf(&b, "\n%s (%s) · %s · %s", m.name, m.route, cmp.Or(m.address, "address unknown"), m.id)
 	}
+	return b.String()
+}
+
+func magicDNS(st *tailscale.Status, name string) []quickMatch {
+	if st == nil {
+		return nil
+	}
+	var matches []quickMatch
 	for _, p := range st.Peers {
 		dns := strings.TrimSuffix(p.DNSName, ".")
 		label, _, _ := strings.Cut(dns, ".")
 		if len(p.TailscaleIPs) == 0 || !(strings.EqualFold(dns, name) || strings.EqualFold(label, name) || strings.EqualFold(p.HostName, name)) {
 			continue
 		}
-		for _, ip := range p.TailscaleIPs {
-			if ip.Is4() {
-				return ip, true
+		ip := p.TailscaleIPs[0]
+		for _, candidate := range p.TailscaleIPs {
+			if candidate.Is4() {
+				ip = candidate
+				break
 			}
 		}
-		return p.TailscaleIPs[0], true
+		addr := withDefaultPort(ip.String())
+		matches = append(matches, quickMatch{addr, cmp.Or(p.HostName, dns), "Tailscale", addr})
 	}
-	return netip.Addr{}, false
+	return matches
 }

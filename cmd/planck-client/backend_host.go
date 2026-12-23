@@ -62,7 +62,7 @@ func hostSettingsFrom(c config.HostConfig) ui.HostSettings {
 	return ui.HostSettings{
 		Name: c.Name, Encoder: c.Adapter, Display: c.Display, Policy: c.Policy.Normalize(), VDDPrimary: c.VDDPrimary,
 		FixedPIN: c.FixedPIN, RequirePINForLAN: c.RequirePINForLAN, AllowTailscaleSameUser: c.AllowTailscaleSameUser,
-		AllowInput: !c.NoInput, Clipboard: ui.ClipboardDirection(cmp.Or(c.Clipboard, config.ClipboardOff)),
+		AllowInput: !c.NoInput, FileTransfer: c.FileTransfer, Clipboard: ui.ClipboardDirection(cmp.Or(c.Clipboard, config.ClipboardOff)),
 		Ports:       ui.HostPorts{Control: int(c.ControlPort), Media: int(c.MediaPort), Discovery: int(c.DiscoveryPort)},
 		AudioDevice: c.AudioDevice, ExcludeApps: c.AudioExcludeApps, VirtualMic: c.VirtualMic,
 		StayAwake: c.StayAwake, LockOnDisconnect: c.LockOnDisconnect, MuteSpeakers: c.MuteSpeakers, PrivacyMode: c.PrivacyMode,
@@ -76,10 +76,12 @@ func sessionSettingsOf(s ui.HostSettings) session.SessionSettings {
 		PrivacyMode: s.PrivacyMode, IdleTimeout: time.Duration(s.IdleTimeoutMinutes) * time.Minute}
 }
 
-// restartable is s without what a running host changes live: its name
-// and its session settings.
+// restartable is s without what a running host changes live: its name,
+// sharing and session settings.
 func restartable(s ui.HostSettings) ui.HostSettings {
 	s.Name = ""
+	s.FileTransfer = false
+	s.Clipboard = ""
 	s.StayAwake, s.LockOnDisconnect, s.MuteSpeakers, s.PrivacyMode, s.IdleTimeoutMinutes = false, false, false, false, 0
 	return s
 }
@@ -104,6 +106,7 @@ func applyHostSettings(c *config.HostConfig, s ui.HostSettings) error {
 	c.Name, c.Adapter, c.Display, c.Policy, c.VDDPrimary = s.Name, s.Encoder, s.Display, policy, s.VDDPrimary
 	c.FixedPIN, c.RequirePINForLAN, c.AllowTailscaleSameUser = s.FixedPIN, s.RequirePINForLAN, s.AllowTailscaleSameUser
 	c.NoInput = !s.AllowInput
+	c.FileTransfer = s.FileTransfer
 	c.Clipboard = string(s.Clipboard)
 	if s.Clipboard == ui.ClipboardOff {
 		c.Clipboard = ""
@@ -125,7 +128,7 @@ func (b *backend) HostSettings() ui.HostSettings {
 	return hostSettingsFrom(b.hostStored)
 }
 
-// SetHostSettings keeps s in host.json. While hosting, a new name and the
+// SetHostSettings keeps s in host.json. While hosting, name, sharing and
 // session settings apply at once, and any other change restarts hosting
 // with it.
 func (b *backend) SetHostSettings(s ui.HostSettings) error {
@@ -159,6 +162,12 @@ func (b *backend) SetHostSettings(s ui.HostSettings) error {
 	}
 	if restartable(before) != restartable(after) {
 		return b.SetHosting(context.Background(), true)
+	}
+	if before.FileTransfer != after.FileTransfer {
+		h.SetFileTransfer(after.FileTransfer)
+	}
+	if before.Clipboard != after.Clipboard {
+		h.SetClipboard(session.DefaultHostConfig().FromStored(stored).Clipboard)
 	}
 	h.SetSessionSettings(sessionSettingsOf(after))
 	return nil

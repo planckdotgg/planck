@@ -13,6 +13,15 @@ var (
 	ErrFingerprintMismatch = errors.New("config: host certificate does not match the pinned fingerprint")
 )
 
+type PinMismatchError struct {
+	HostID, Expected, Received string
+}
+
+func (e *PinMismatchError) Error() string {
+	return fmt.Sprintf("Host certificate changed. Saved: %.12s. Received: %.12s. Only pair again if you verified the new fingerprint on the host.", e.Expected, e.Received)
+}
+func (*PinMismatchError) Unwrap() error { return ErrFingerprintMismatch }
+
 type PinnedHost struct {
 	HostID          string    `json:"hostID"`
 	Name            string    `json:"name"`
@@ -48,7 +57,7 @@ func (c ClientConfig) CheckPin(hostID, fingerprint string) (PinnedHost, error) {
 		return PinnedHost{}, fmt.Errorf("%w: %s", ErrUnknownHost, hostID)
 	}
 	if !strings.EqualFold(h.CertFingerprint, fingerprint) {
-		return h, fmt.Errorf("%w: %s", ErrFingerprintMismatch, hostID)
+		return h, &PinMismatchError{hostID, h.CertFingerprint, fingerprint}
 	}
 	return h, nil
 }
@@ -61,8 +70,8 @@ func VerifyPinnedCert(fingerprint string) func(rawCerts [][]byte, _ [][]*x509.Ce
 		if len(rawCerts) == 0 {
 			return errors.New("config: peer sent no certificate")
 		}
-		if !strings.EqualFold(CertFingerprint(rawCerts[0]), fingerprint) {
-			return ErrFingerprintMismatch
+		if got := CertFingerprint(rawCerts[0]); !strings.EqualFold(got, fingerprint) {
+			return &PinMismatchError{Expected: fingerprint, Received: got}
 		}
 		return nil
 	}

@@ -29,7 +29,7 @@ func (a *App) hostPage(f *settingsFrame) {
 		setPanel("Security & pairing", nil, func() {
 			a.entries(f, "host.pinMode", "host.pinLAN", "host.tailnet", "host.paired")
 		})
-		setPanel("Clients", nil, func() { a.entries(f, "host.kick", "host.allowInput", "host.clipboard") })
+		setPanel("Clients", nil, func() { a.entries(f, "host.kick", "host.allowInput", "host.clipboard", "host.fileTransfer") })
 	})
 }
 

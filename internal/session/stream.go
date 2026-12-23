@@ -612,7 +612,7 @@ func (st *stream) sendPeerState() {
 		return
 	}
 	ps := &wire.PeerState{MicDevice: st.micDevice, MicHint: st.micHint}
-	if c := st.h.clip; c != nil {
+	if c := st.h.clip.Load(); c != nil {
 		cfg := c.config()
 		ps.ClipboardSend, ps.ClipboardRecv = cfg.Send, cfg.Receive
 	}

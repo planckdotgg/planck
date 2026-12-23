@@ -67,12 +67,12 @@ type Guard struct {
 	origin [16]byte
 
 	mu      sync.Mutex
-	applied [32]byte
-	sent    [32]byte
+	last    [32]byte
+	pending map[[32]byte]bool
 }
 
 func NewGuard() *Guard {
-	g := &Guard{}
+	g := &Guard{pending: make(map[[32]byte]bool)}
 	_, _ = rand.Read(g.origin[:])
 	return g
 }
@@ -84,28 +84,41 @@ func (g *Guard) Origin() [16]byte { return g.origin }
 // or the item it sent last.
 func (g *Guard) Outgoing(data []byte) (hash [32]byte, send bool) {
 	hash = sha256.Sum256(data)
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if hash == g.applied || hash == g.sent {
-		return hash, false
-	}
-	g.sent, g.applied = hash, [32]byte{}
-	return hash, true
+	send, _ = g.Transfer(hash, nil)
+	return hash, send
 }
 
-// Incoming says whether to apply a remote item, and records it as applied
-// when so.
+// Incoming records a remote item immediately unless it would echo.
 func (g *Guard) Incoming(origin [16]byte, hash [32]byte) bool {
 	if origin == g.origin {
 		return false
 	}
+	ok, _ := g.Transfer(hash, nil)
+	return ok
+}
+
+// Transfer reserves hash while a send or write runs, since clipboard watchers
+// may fire before Write returns. Only successful transfers replace the last hash.
+func (g *Guard) Transfer(hash [32]byte, run func() error) (bool, error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if hash == g.applied || hash == g.sent {
-		return false
+	if hash == g.last || g.pending[hash] {
+		g.mu.Unlock()
+		return false, nil
 	}
-	g.applied, g.sent = hash, [32]byte{}
-	return true
+	if run != nil {
+		g.pending[hash] = true
+		g.mu.Unlock()
+		err := run()
+		g.mu.Lock()
+		delete(g.pending, hash)
+		if err != nil {
+			g.mu.Unlock()
+			return false, err
+		}
+	}
+	g.last = hash
+	g.mu.Unlock()
+	return true, nil
 }
 
 var errWatching = errors.New("clipboard: already watched")

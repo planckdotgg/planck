@@ -245,6 +245,10 @@ var settingEntries = []settingEntry{
 		build: func(a *App, f *settingsFrame) {
 			f.hsSwitch("Let clients control this machine", "Keyboard, mouse and gamepad from the device streaming.", func(x *HostSettings) *bool { return &x.AllowInput })
 		}},
+	{id: "host.fileTransfer", cat: catHost, title: "Allow incoming file transfers", aliases: "send files receive",
+		build: func(a *App, f *settingsFrame) {
+			f.hsSwitch("Allow incoming file transfers", "Turning off stops transfers. Clients may need to reconnect after you turn it on.", func(x *HostSettings) *bool { return &x.FileTransfer })
+		}},
 	{id: "host.clipboard", cat: catHost, title: "Clipboard when hosting", aliases: "clipboard copy paste direction",
 		build: func(a *App, f *settingsFrame) {
 			f.row("Clipboard when hosting", "", func() {

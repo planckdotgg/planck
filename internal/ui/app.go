@@ -112,7 +112,7 @@ type App struct {
 	// was connecting: a connect that succeeds anyway is dropped.
 	abandoned   bool
 	cancel      context.CancelFunc
-	connectErr  string
+	connectErr  error
 	settingsErr string
 	hostingBusy bool
 	pairBusy    bool
@@ -461,6 +461,10 @@ func (a *App) connect(target, name string) { a.startConnect(target, name, true) 
 // first. A connect to another target replaces one under way, which the
 // launcher may not show.
 func (a *App) startConnect(target, name string, window bool) {
+	a.runConnect(target, name, window, func(ctx context.Context) error { return a.backend.Connect(ctx, target) })
+}
+
+func (a *App) runConnect(target, name string, window bool, connect func(context.Context) error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
 	if a.connecting != "" {
@@ -473,14 +477,14 @@ func (a *App) startConnect(target, name string, window bool) {
 	}
 	a.connectGen++
 	gen := a.connectGen
-	a.connecting, a.connectTarget, a.cancel, a.connectErr, a.abandoned = name, target, cancel, "", false
+	a.connecting, a.connectTarget, a.cancel, a.connectErr, a.abandoned = name, target, cancel, nil, false
 	a.mu.Unlock()
 	if a.streamWin != nil && window {
 		a.streamWin.OpenStreamWindow(name)
 	}
 	a.bump()
 	go func() {
-		err := a.backend.Connect(ctx, target)
+		err := connect(ctx)
 		a.mu.Lock()
 		if a.connectGen != gen {
 			a.mu.Unlock()
@@ -491,7 +495,7 @@ func (a *App) startConnect(target, name string, window bool) {
 		a.connecting, a.connectTarget, a.cancel, a.abandoned = "", "", nil, false
 		toPairing := errors.Is(err, ErrPairingRequired)
 		if err != nil && !toPairing && !errors.Is(err, context.Canceled) {
-			a.connectErr = err.Error()
+			a.connectErr = err
 		}
 		a.mu.Unlock()
 		cancel()
@@ -609,7 +613,7 @@ func (a *App) pairing(step func(ctx context.Context) error) {
 		if toHosts {
 			// Paired, so the host's PIN has changed: the error belongs on
 			// Hosts, where connecting again needs none.
-			a.connectErr = err.Error()
+			a.connectErr = err
 		}
 		a.mu.Unlock()
 		a.post(func() {

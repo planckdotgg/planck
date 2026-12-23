@@ -624,23 +624,49 @@ func (b *backend) Connect(ctx context.Context, target string) error {
 	}
 	t, name := b.resolveTarget(ctx, id)
 	err = b.dial(ctx, t, "")
+	var mismatch *config.PinMismatchError
+	if errors.As(err, &mismatch) && mismatch.HostID != "" {
+		return &ui.PairAgainError{Mismatch: mismatch, PairAgain: func(ctx context.Context) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			err := config.UpdateClientConfig(b.dir, func(c *config.ClientConfig) error {
+				if _, err := c.CheckPin(mismatch.HostID, mismatch.Expected); err != nil {
+					return errors.New("Pairing changed. Connect again to check the host certificate.")
+				}
+				delete(c.PinnedHosts, mismatch.HostID)
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			b.reloadPins()
+			// Bind PIN submission to the certificate shown, even if discovery changes.
+			t.Fingerprint = mismatch.Received
+			return b.requestPairing(t, name)
+		}}
+	}
 	if errors.Is(err, transport.ErrAuthDenied) {
 		var denied *session.HostDeniedError
 		if errors.As(err, &denied) && t.Fingerprint == "" {
 			// The PIN then pairs only with the certificate the user checked.
 			t.Fingerprint = denied.Fingerprint
 		}
-		b.mu.Lock()
-		b.pair = ui.PairState{Status: ui.PairPending, HostName: name, Fingerprint: t.Fingerprint, TailscaleSameUser: b.sameUser(t), Address: t.Addr}
-		if v, ok := b.finder.lookup(t.HostID); ok {
-			b.pair.Address, b.pair.PathKind, b.pair.RTTMs = v.controlAddr(v.Best), v.Best.Kind, float64(v.Best.RTT)/1e6
-		}
-		b.pairTo = t
-		b.mu.Unlock()
-		b.changed()
-		return ui.ErrPairingRequired
+		return b.requestPairing(t, name)
 	}
 	return err
+}
+
+func (b *backend) requestPairing(t session.Target, name string) error {
+	b.mu.Lock()
+	b.pair = ui.PairState{Status: ui.PairPending, HostName: name, Fingerprint: t.Fingerprint, TailscaleSameUser: b.sameUser(t), Address: t.Addr}
+	if v, ok := b.finder.lookup(t.HostID); ok {
+		b.pair.Address, b.pair.PathKind, b.pair.RTTMs = v.controlAddr(v.Best), v.Best.Kind, float64(v.Best.RTT)/1e6
+	}
+	b.pairTo = t
+	b.mu.Unlock()
+	b.changed()
+	return ui.ErrPairingRequired
 }
 
 func (b *backend) sameUser(t session.Target) bool {

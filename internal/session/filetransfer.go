@@ -28,6 +28,17 @@ type incomingFiles struct {
 	idle     *time.Timer
 }
 
+// SetFileTransfer revokes active transfers immediately. A client that didn't
+// negotiate file streams needs to reconnect after enabling them.
+func (h *Host) SetFileTransfer(allow bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.filesAllowed.Store(allow)
+	if !allow {
+		h.cancelFilesLocked()
+	}
+}
+
 func (h *Host) cancelFilesLocked() {
 	if in := h.incoming; in != nil {
 		in.idle.Stop()
@@ -50,7 +61,7 @@ func (h *Host) fileControl(s *transport.Session, msg wire.Message) {
 	case *wire.FileOffer:
 		decision := &wire.FileDecision{TransferID: m.TransferID}
 		switch {
-		case !h.cfg.FileTransfer:
+		case !h.filesAllowed.Load():
 			decision.Reason = filesDisabled
 		case h.incoming != nil:
 			decision.Reason = "A transfer is already in progress"

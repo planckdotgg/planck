@@ -333,10 +333,10 @@ type conn struct {
 	frames chan *frameBuf
 	free   chan *frameBuf
 
-	jb     *audio.JitterBuffer
-	player audio.Player
-	gain   *atomic.Uint64
-	mic    *micSender
+	jb          *audio.JitterBuffer
+	queuedAudio atomic.Int64
+	gain        *atomic.Uint64
+	mic         *micSender
 
 	// Serialize the sequence frontier, its held state and route changes.
 	inputSeq        atomic.Uint32
@@ -553,12 +553,7 @@ func (c *Client) connect(ctx context.Context, t Target) (*conn, error) {
 		if openPlayer == nil {
 			openPlayer = newAudioPlayer
 		}
-		if p, err := openPlayer(); err != nil {
-			c.logf("planck: audio output unavailable: %v", err)
-		} else {
-			cc.player = p
-			cc.wg.Go(cc.audioLoop)
-		}
+		cc.wg.Go(func() { cc.audioLoop(openPlayer, c.logf) })
 	}
 	cc.wg.Go(func() { cc.reportLoop(c.logf) })
 	return cc, nil
@@ -684,6 +679,9 @@ func (c *Client) dialRoute(ctx context.Context, cc *conn, r resolved) (*route, e
 		}
 		w, err := hex.DecodeString(want)
 		if err != nil || subtle.ConstantTimeCompare(w, fp[:]) != 1 {
+			if isPinned {
+				return &config.PinMismatchError{HostID: pinKey, Expected: want, Received: hex.EncodeToString(fp[:])}
+			}
 			return config.ErrFingerprintMismatch
 		}
 		return nil
@@ -1462,14 +1460,35 @@ func (cc *conn) onAudio(h wire.AudioHeader, opus []byte) {
 
 // audioLoop plays one 10 ms frame per tick on transport.Mono deadlines; the
 // jitter buffer and the device queue absorb clock drift.
-func (cc *conn) audioLoop() {
-	defer cc.player.Close()
+func (cc *conn) audioLoop(open func() (audio.Player, error), logf func(string, ...any)) {
 	dec, err := audio.NewDecoder(audio.DefaultFrameDuration)
 	if err != nil {
+		logf("planck: audio decoder unavailable: %v", err)
 		return
 	}
 	playout := audio.NewPlayout(cc.jb, dec)
 	pcm := make([]int16, dec.FrameSamples()*audio.Channels)
+	var player audio.Player
+	closePlayer := func() {
+		if player != nil {
+			player.Close()
+			player = nil
+			cc.queuedAudio.Store(0)
+		}
+	}
+	defer closePlayer()
+	var retryAt int64
+	var delay time.Duration
+	failed := func(err error) {
+		closePlayer()
+		if delay == 0 {
+			logf("planck: audio output unavailable: %v; retrying", err)
+			delay = 250 * time.Millisecond
+		} else {
+			delay = min(delay*2, 2*time.Second)
+		}
+		retryAt = transport.Mono() + int64(delay)
+	}
 	step := int64(audio.DefaultFrameDuration)
 	next := transport.Mono()
 	for cc.ctx.Err() == nil {
@@ -1482,7 +1501,27 @@ func (cc *conn) audioLoop() {
 			continue
 		}
 		applyGain(pcm, math.Float64frombits(cc.gain.Load()))
-		_ = cc.player.Write(pcm)
+		// Keep consuming playout during an outage so recovery starts at live audio.
+		if player == nil {
+			if next < retryAt {
+				continue
+			}
+			p, err := open()
+			if err != nil {
+				failed(err)
+				continue
+			}
+			player = p
+		}
+		if err := player.Write(pcm); err != nil {
+			failed(err)
+			continue
+		}
+		cc.queuedAudio.Store(int64(playerQueued(player)))
+		if delay != 0 {
+			logf("planck: audio output recovered")
+			delay = 0
+		}
 	}
 }
 
@@ -1564,7 +1603,7 @@ func (cc *conn) stats() ClientStats {
 	s.FPS, s.Kbps = cc.recv.per(transport.Mono())
 	if cc.jb != nil {
 		s.AudioBufferMs = ms(int64(cc.jb.Stats().Depth))
-		s.AudioBufferMs += ms(int64(playerQueued(cc.player)))
+		s.AudioBufferMs += ms(cc.queuedAudio.Load())
 	}
 	// Video datagrams are what remains after audio and the clock probes:
 	// each side pings four times a second once media is up.

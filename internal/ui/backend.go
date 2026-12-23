@@ -18,6 +18,15 @@ import (
 // before returning it, and the app opens the Pairing screen.
 var ErrPairingRequired = errors.New("pairing required")
 
+// PairAgainError offers explicit recovery only for a previously pinned host.
+type PairAgainError struct {
+	Mismatch  *config.PinMismatchError
+	PairAgain func(context.Context) error
+}
+
+func (e *PairAgainError) Error() string { return e.Mismatch.Error() }
+func (e *PairAgainError) Unwrap() error { return e.Mismatch }
+
 // Quick Connect errors: Connect returns them for text that names no host
 // it can reach.
 var (
@@ -245,9 +254,10 @@ type HostSettings struct {
 	AllowTailscaleSameUser bool
 	// AllowInput lets clients' keyboard, mouse and gamepad drive this
 	// machine.
-	AllowInput bool
-	Clipboard  ClipboardDirection
-	Ports      HostPorts
+	AllowInput   bool
+	Clipboard    ClipboardDirection
+	FileTransfer bool
+	Ports        HostPorts
 
 	// AudioDevice is the output whose sound streams, by AudioDevice.ID
 	// (Windows); empty is everything this machine plays but Planck.

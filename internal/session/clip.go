@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"sync/atomic"
 	"time"
@@ -99,17 +100,17 @@ func (s *clipSync) sendLoop(ctx context.Context) {
 			s.logf("planck: clipboard item of %d MiB not shared (the limit is 16 MiB)", it.Size>>20)
 			continue
 		}
-		hash, ok := s.guard.Outgoing(it.Data)
-		if !ok {
-			continue
-		}
-		c := &wire.Clip{Format: wire.ClipFormat(it.Format), Origin: s.guard.Origin(), Hash: hash, Data: it.Data}
-		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := sess.SendClipboard(sctx, c)
-		cancel()
+		hash := sha256.Sum256(it.Data)
+		sent, err := s.guard.Transfer(hash, func() error {
+			c := &wire.Clip{Format: wire.ClipFormat(it.Format), Origin: s.guard.Origin(), Hash: hash, Data: it.Data}
+			sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			return sess.SendClipboard(sctx, c)
+		})
 		switch {
-		case err == nil:
+		case sent:
 			s.sent.Add(1)
+		case err == nil:
 		case errors.Is(err, transport.ErrPeerUnsupported):
 		default:
 			s.logf("planck: clipboard not shared: %v", err)
@@ -119,14 +120,19 @@ func (s *clipSync) sendLoop(ctx context.Context) {
 
 // incoming applies a peer's item.
 func (s *clipSync) incoming(c *wire.Clip) {
-	if !s.config().Receive || !s.guard.Incoming(c.Origin, c.Hash) {
+	if !s.config().Receive || c.Origin == s.guard.Origin() {
 		return
 	}
-	if err := s.board.Write(clipboard.Item{Format: clipboard.Format(c.Format), Data: c.Data, Size: len(c.Data)}); err != nil {
+	applied, err := s.guard.Transfer(c.Hash, func() error {
+		return s.board.Write(clipboard.Item{Format: clipboard.Format(c.Format), Data: c.Data, Size: len(c.Data)})
+	})
+	if err != nil {
 		s.logf("planck: clipboard not applied: %v", err)
 		return
 	}
-	s.received.Add(1)
+	if applied {
+		s.received.Add(1)
+	}
 }
 
 func (s *clipSync) stats() ClipboardStats {
