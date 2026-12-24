@@ -11,7 +11,7 @@ Open-source, low-latency game streaming: a host and a native desktop client, wri
 |---|---|
 | Windows 10 (2004) or later, x64 | [Installer](https://planck.gg/api/download?platform=windows) (`planck-<version>-windows-x64-setup.exe`), machine-wide `planck-<version>-windows-x64.msi`, or portable `planck-<version>-windows-x64.zip` |
 | macOS 14 or later | [Apple silicon DMG](https://planck.gg/api/download?platform=macos) (`planck-<version>-macos-arm64.dmg`), or `planck-<version>-macos-amd64.dmg` for Intel Macs |
-| Linux x86_64, aarch64 | `planck-<version>-linux-<arch>.tar.gz`: a command-line preview with no desktop window or streaming yet |
+| Linux x86_64, aarch64 (beta) | [Tarball](https://planck.gg/api/download?platform=linux) (`planck-<version>-linux-x86_64.tar.gz` or `aarch64`): GTK 4 desktop client and headless host for X11 and Wayland (verified in CI, not yet tested on bare-metal hardware) |
 
 Every file is on the [Releases](https://github.com/planckdotgg/planck/releases) page, with `SHA256SUMS.txt`.
 
@@ -19,8 +19,8 @@ The Windows installer defaults to all users. Accept the UAC prompt and keep the 
 
 ## What it does
 
-- **Stream a desktop or a game** from a Windows or macOS host to a Windows or macOS client. Any client can also host from its **Hosting** switch.
-- **Hardware encode on every major GPU:** NVIDIA NVENC, AMD AMF and Intel oneVPL (Quick Sync) on Windows, and VideoToolbox on macOS. Codecs are HEVC, AV1 and H.264, with 4:4:4 chroma and 10-bit HDR10 where the GPU supports them.
+- **Stream a desktop or a game** across Windows, macOS, and Linux (beta). Any client can also host from its **Hosting** switch.
+- **Hardware encode on every major GPU:** NVIDIA NVENC, AMD AMF and Intel oneVPL (Quick Sync) on Windows, VideoToolbox on macOS, and NVENC or VA-API on Linux (beta). Codecs are HEVC, AV1 and H.264, with 4:4:4 chroma and 10-bit HDR10 where the GPU supports them.
 - **Low-latency transport:** encrypted UDP media with adaptive forward error correction and rate control. QUIC carries control and pairing.
 - **Tailscale-aware:** finds your own devices on your tailnet, sizes packets for its MTU, and prefers a direct LAN path when both ends share one.
 - **Audio, microphone, gamepads, keyboard, mouse and clipboard** go both ways where the platform allows.
